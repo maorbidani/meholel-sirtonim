@@ -1,6 +1,10 @@
 export type AspectRatio = '9:16' | '1:1';
 
-export type VoiceStyle = 'calm_male' | 'warm_female' | 'energetic_narrator';
+export type VoiceStyle =
+  | 'dramatic_deep'
+  | 'calm_male'
+  | 'warm_female'
+  | 'energetic_narrator';
 
 export type VisualStyle =
   | 'cinematic_realism'

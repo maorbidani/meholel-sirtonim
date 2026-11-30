@@ -16,6 +16,7 @@ interface VideoPreviewPlayerProps {
   currentTimeSec: number;
   isPlaying: boolean;
   showEnglishHint: boolean;
+  highlightActiveWord?: boolean;
   isExporting: boolean;
   exportProgress: number;
   exportStageLabel: string;
@@ -33,6 +34,7 @@ export const VideoPreviewPlayer: React.FC<VideoPreviewPlayerProps> = ({
   currentTimeSec,
   isPlaying,
   showEnglishHint,
+  highlightActiveWord = false,
   isExporting,
   exportProgress,
   exportStageLabel,
@@ -60,7 +62,8 @@ export const VideoPreviewPlayer: React.FC<VideoPreviewPlayerProps> = ({
       totalDurationSec,
       currentTimeSec,
       bitmaps,
-      showEnglishHint
+      showEnglishHint,
+      highlightActiveWord
     );
   }, [
     width,
@@ -71,6 +74,7 @@ export const VideoPreviewPlayer: React.FC<VideoPreviewPlayerProps> = ({
     currentTimeSec,
     bitmaps,
     showEnglishHint,
+    highlightActiveWord,
   ]);
 
   const activeSceneIdx = Math.max(

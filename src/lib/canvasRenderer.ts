@@ -207,7 +207,8 @@ function renderSubtitles(
   aspectRatio: AspectRatio,
   scene: SceneItem,
   localTime: number,
-  showEnglishHint: boolean
+  showEnglishHint: boolean,
+  highlightActiveWord = false
 ) {
   const chunks = buildSubtitleChunks(scene.word_pairs);
   if (!chunks.length) return;
@@ -300,11 +301,11 @@ function renderSubtitles(
     const centerY = boxY + verticalPad + lineHeight * (lineIdx + 0.5);
 
     for (const item of line) {
-      const isActive = item.pair.id === activeWordId;
+      const isActive = highlightActiveWord && item.pair.id === activeWordId;
       const isSpoken = item.globalIdx <= activeWordIndex;
 
       if (isActive) {
-        // Subtle warm highlight capsule behind active word
+        // Optional subtle highlight capsule behind active word
         ctx.fillStyle = 'rgba(250, 204, 21, 0.22)';
         drawRoundedRect(
           ctx,
@@ -318,11 +319,13 @@ function renderSubtitles(
       }
 
       ctx.font = `${isActive ? '800' : '700'} ${fontSize}px Heebo, system-ui, sans-serif`;
-      ctx.fillStyle = isActive
-        ? '#FACC15'
-        : isSpoken
-          ? '#FFFFFF'
-          : 'rgba(255, 255, 255, 0.72)';
+      ctx.fillStyle = highlightActiveWord
+        ? isActive
+          ? '#FACC15'
+          : isSpoken
+            ? '#FFFFFF'
+            : 'rgba(255, 255, 255, 0.72)'
+        : '#FFFFFF';
 
       // Draw Hebrew word right-aligned at rightCursor
       ctx.direction = 'rtl';
@@ -356,7 +359,8 @@ export function renderVideoFrame(
   totalDurationSec: number,
   currentTimeSec: number,
   bitmaps: BitmapCache,
-  showEnglishHint = false
+  showEnglishHint = false,
+  highlightActiveWord = false
 ) {
   ctx.clearRect(0, 0, width, height);
   ctx.fillStyle = '#090D16';
@@ -418,8 +422,17 @@ export function renderVideoFrame(
   ctx.fillStyle = scrim;
   ctx.fillRect(0, height * 0.56, width, height * 0.44);
 
-  // Render live word-by-word RTL Hebrew subtitles
-  renderSubtitles(ctx, width, height, aspectRatio, scene, localTime, showEnglishHint);
+  // Render clean RTL Hebrew subtitles synchronized to audio chunks
+  renderSubtitles(
+    ctx,
+    width,
+    height,
+    aspectRatio,
+    scene,
+    localTime,
+    showEnglishHint,
+    highlightActiveWord
+  );
 
   // Subtle timeline progress bar at bottom edge
   if (totalDurationSec > 0) {

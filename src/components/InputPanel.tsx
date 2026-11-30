@@ -26,16 +26,17 @@ interface InputPanelProps {
 }
 
 const VOICE_OPTIONS: Array<{ id: VoiceStyle; label: string; detail: string }> = [
-  { id: 'warm_female', label: 'אישה חמה ורהוטה', detail: 'קריינות עיתונאית טבעית ונעימה (Kore)' },
+  { id: 'dramatic_deep', label: 'גבר סמכותי, דרמטי ועמוק', detail: 'קול עבה, חזק ומלא נוכחות לסיפור דרמטי (Fenrir)' },
   { id: 'calm_male', label: 'גבר רגוע ודוקומנטרי', detail: 'טון סמכותי, שקול ומדויק (Charon)' },
+  { id: 'warm_female', label: 'אישה חמה ורהוטה', detail: 'קריינות עיתונאית טבעית ונעימה (Kore)' },
   { id: 'energetic_narrator', label: 'קריינות אנרגטית', detail: 'קצב מהיר וסוחף לרשתות חברתיות (Puck)' },
 ];
 
 const VISUAL_OPTIONS: Array<{ id: VisualStyle; label: string; detail: string }> = [
-  { id: 'cinematic_realism', label: 'ריאליזם קולנועי', detail: 'תאורה דרמטית, עומק שדה ואווירה דוקומנטרית' },
-  { id: 'minimalist_editorial', label: 'איור עיתונאי מינימליסטי', detail: 'צורות גאומטריות נקיות בסגנון מגזין' },
-  { id: 'warm_watercolor', label: 'צבעי מים חמים', detail: 'שכבות צבע רכות ואורגניות על נייר חם' },
-  { id: 'modern_3d', label: 'תלת-ממד מודרני', detail: 'נפחים איזומטריים נקיים ותאורת סטודיו' },
+  { id: 'cinematic_realism', label: 'ריאליזם קולנועי', detail: 'דמויות וסצנות חיות עם תאורה דרמטית ואווירה דוקומנטרית' },
+  { id: 'minimalist_editorial', label: 'איור עיתונאי סיפורי', detail: 'דמויות וסביבות ברורות בסגנון איור מגזין' },
+  { id: 'warm_watercolor', label: 'צבעי מים חמים', detail: 'שכבות צבע רכות ואורגניות של דמויות ונופים' },
+  { id: 'modern_3d', label: 'תלת-ממד סיפורי', detail: 'דמויות וסצנות מפוסלות בתאורת סטודיו עשירה' },
 ];
 
 export const InputPanel: React.FC<InputPanelProps> = ({
@@ -66,7 +67,7 @@ export const InputPanel: React.FC<InputPanelProps> = ({
             הפכו כל מאמר בעברית לסרטון וואטסאפ מלוטש באנגלית עם כתוביות מסונכרנות
           </h1>
           <p className="mt-2 text-sm md:text-base text-slate-600 leading-relaxed">
-            הדביקו מאמר בעברית, בחרו יחס תצוגה וסגנון קריינות — והמערכת תפיק תסריט אנגלי עד 3 דקות, 10–16 סצנות מאוירות בתנועת Ken Burns וכתוביות עבריות חיות מילה-אחר-מילה.
+            הדביקו מאמר בעברית, בחרו יחס תצוגה וסגנון קריינות — והמערכת תפיק תסריט אנגלי עד 3 דקות, 10–16 סצנות הממחישות את הסיפור בתנועת Ken Burns וכתוביות עבריות נקיות ומסונכרנות לשמע.
           </p>
         </div>
 

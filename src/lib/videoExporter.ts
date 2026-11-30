@@ -78,6 +78,7 @@ export async function exportWhatsAppVideo(params: {
   bitmaps: BitmapCache;
   title: string;
   showEnglishHint: boolean;
+  highlightActiveWord?: boolean;
   onProgress: (pct: number, stageLabel: string) => void;
 }): Promise<ExportResult> {
   const {
@@ -87,6 +88,7 @@ export async function exportWhatsAppVideo(params: {
     bitmaps,
     title,
     showEnglishHint,
+    highlightActiveWord = false,
     onProgress,
   } = params;
 
@@ -125,6 +127,7 @@ export async function exportWhatsAppVideo(params: {
       aspectRatio,
       bitmaps,
       showEnglishHint,
+      highlightActiveWord,
       filename: `${safeSlug}.mp4`,
       onProgress,
     });
@@ -141,6 +144,7 @@ export async function exportWhatsAppVideo(params: {
     aspectRatio,
     bitmaps,
     showEnglishHint,
+    highlightActiveWord,
     safeSlug,
     onProgress,
   });
@@ -159,6 +163,7 @@ async function exportWithWebCodecs(params: {
   aspectRatio: AspectRatio;
   bitmaps: BitmapCache;
   showEnglishHint: boolean;
+  highlightActiveWord: boolean;
   filename: string;
   onProgress: (pct: number, stageLabel: string) => void;
 }): Promise<ExportResult> {
@@ -175,6 +180,7 @@ async function exportWithWebCodecs(params: {
     aspectRatio,
     bitmaps,
     showEnglishHint,
+    highlightActiveWord,
     filename,
     onProgress,
   } = params;
@@ -275,7 +281,8 @@ async function exportWithWebCodecs(params: {
       totalDurationSec,
       t,
       bitmaps,
-      showEnglishHint
+      showEnglishHint,
+      highlightActiveWord
     );
 
     const timestampUs = Math.round(t * 1_000_000);
@@ -322,6 +329,7 @@ async function exportWithMediaRecorder(params: {
   aspectRatio: AspectRatio;
   bitmaps: BitmapCache;
   showEnglishHint: boolean;
+  highlightActiveWord: boolean;
   safeSlug: string;
   onProgress: (pct: number, stageLabel: string) => void;
 }): Promise<ExportResult> {
@@ -336,6 +344,7 @@ async function exportWithMediaRecorder(params: {
     aspectRatio,
     bitmaps,
     showEnglishHint,
+    highlightActiveWord,
     safeSlug,
     onProgress,
   } = params;
@@ -405,7 +414,8 @@ async function exportWithMediaRecorder(params: {
         totalDurationSec,
         Math.min(elapsed, totalDurationSec),
         bitmaps,
-        showEnglishHint
+        showEnglishHint,
+        highlightActiveWord
       );
       const pct = Math.min(98, 10 + Math.round((elapsed / totalDurationSec) * 88));
       onProgress(pct, `מקליט וידאו בזמן אמת (${Math.min(Math.floor(elapsed), Math.ceil(totalDurationSec))}ש / ${Math.ceil(totalDurationSec)}ש)...`);

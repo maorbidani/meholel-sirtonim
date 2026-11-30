@@ -152,8 +152,12 @@ async function callWithRetryAndFallback<T>(
 
 const VOICE_MAP: Record<
   string,
-  { voiceName: 'Charon' | 'Kore' | 'Puck'; style: string }
+  { voiceName: 'Charon' | 'Kore' | 'Puck' | 'Fenrir'; style: string }
 > = {
+  dramatic_deep: {
+    voiceName: 'Fenrir',
+    style: 'Deep, resonant, very authoritative, bold dramatic documentary trailer baritone voice',
+  },
   calm_male: {
     voiceName: 'Charon',
     style: 'Calm, authoritative, warm documentary male narrator with measured clear pacing',
@@ -170,13 +174,13 @@ const VOICE_MAP: Record<
 
 const VISUAL_STYLE_DESCRIPTIONS: Record<string, string> = {
   cinematic_realism:
-    'Cinematic Realism — dramatic chiaroscuro lighting, rich atmospheric depth, filmic silhouettes, layered horizon haze, architectural framing, subtle warm-to-deep shadows',
+    'Cinematic Realism — dramatic chiaroscuro lighting, rich atmospheric depth, expressive human characters and historical or modern real-world settings, layered horizon haze, warm-to-deep shadows',
   minimalist_editorial:
-    'Minimalist Editorial Illustration — bold clean geometric shapes, refined New Yorker / Monocle magazine vector composition, crisp negative space, flat tonal planes with subtle grain',
+    'Figurative Editorial Illustration — expressive stylized human figures, recognizable narrative environments, bold New Yorker / Monocle magazine illustration style, crisp negative space, rich storytelling silhouettes',
   warm_watercolor:
-    'Warm Watercolor — soft organic layered washes, translucent pigment overlaps, delicate botanical/organic edges, warm sunlit paper tone, gentle artistic diffusion',
+    'Warm Watercolor — soft organic layered washes, recognizable characters, landscapes, animals, and sunlit scenes with translucent pigment overlaps and warm paper tone',
   modern_3d:
-    'Modern 3D — clean isometric and sculptural geometric forms, soft studio rim lighting, smooth matte-satin gradients, subtle ambient occlusion shadows, sleek contemporary composition',
+    'Stylized 3D Story Art — clean sculpted figurative characters, expressive silhouettes, architectural and natural environments with soft studio rim lighting and ambient occlusion — strictly narrative scenes, never abstract geometric shapes',
 };
 
 function sanitizeSvg(rawSvg: string, width: number, height: number): string {
@@ -332,13 +336,21 @@ export async function generateScriptFromArticle(body: Record<string, unknown>) {
 
   const ai = getAiClient();
 
-  const systemInstruction = `You are a senior documentary scriptwriter and bilingual Hebrew-English localization editor for short-form social video.
+  const voiceGuidance =
+    chosenVoice === 'dramatic_deep'
+      ? 'Use short, bold, cinematic documentary sentences with commanding dramatic cadence and impactful pauses suited for a deep, authoritative baritone narrator.'
+      : 'Use crisp, natural, engaging spoken English suited for editorial video narration.';
+
+  const systemInstruction = `You are a senior documentary scriptwriter, visual director, and bilingual Hebrew-English localization editor for short-form social video.
 Your job is to transform a Hebrew article into an engaging, natural-sounding English video narration script optimized for WhatsApp sharing (under 3 minutes total audio).
 
 CRITICAL CONSTRAINTS:
-1. Total English word count across ALL scenes MUST be between 220 and 390 words (strictly capped at 400 words max so narration stays under 3 minutes).
+1. Total English word count across ALL scenes MUST be between 220 and 390 words (strictly capped at 400 words max so narration stays under 3 minutes). ${voiceGuidance}
 2. Break the narration into 10 to 16 sequential scenes (aim for 10-12 scenes for shorter articles, 12-15 for rich articles). Each scene should have 18 to 35 spoken English words.
-3. For each scene, craft a detailed 'image_prompt' in English matching the chosen visual style (${chosenVisual}) and suited for ${chosenRatio} framing. Maintain a consistent, cohesive color palette and mood across every scene. Do not ask for text or words inside the image.
+3. For each scene, craft a concrete, FIGURATIVE, LITERAL 'image_prompt' in English matching the chosen visual style (${chosenVisual}) and suited for ${chosenRatio} framing:
+   - Depict the EXACT people, historical/biblical figures, animals, objects, and physical places mentioned or implied in that scene (for example: if the scene mentions Jacob sending angels/messengers to meet Esau, describe Jacob as a bearded traveler in ancient robes standing on a sunlit desert ridge sending luminous winged messengers toward a distant canyon where Esau and his riders wait; if it mentions letting go of heavy thoughts or fear, show a person walking down a mountain path opening their hands as dark storm clouds part into golden dawn light).
+   - STRICTLY FORBIDDEN in 'image_prompt': abstract geometric shapes, floating cubes, hexagons, polyhedra, generic icons, glowing orbs alone, or conceptual diagrams. Every scene MUST show recognizable figurative subjects and real environments.
+   - Maintain a cohesive color palette and mood across every scene. Do not ask for text or words inside the image.
 4. For each scene, provide 'word_pairs': an ordered array of { "en": string, "he": string } objects covering EVERY spoken word in 'english_narration' in exact English spoken order!
    - Each item's 'en' should be 1 English word (or a tight 2-word functional phrase like "of the", "in a" only when Hebrew uses a single prefix/word).
    - Each item's 'he' MUST be the natural contextual Hebrew translation of that word/phrase in context, so that reading the sequence of 'he' items in RTL order forms smooth, natural, idiomatic Hebrew subtitles! Include natural punctuation (like commas or periods) attached cleanly to the corresponding Hebrew word where appropriate.
@@ -460,7 +472,7 @@ export async function generateSceneVisual(body: Record<string, unknown>) {
 
   // Attempt 1: Native image generation (gemini-2.5-flash-image)
   try {
-    const imagePromptText = `${imagePrompt}. Visual style: ${styleDesc}. Cohesive color palette: ${palette.join(', ')}. Leave the lower 20% slightly calmer/darker for crisp subtitle readability. No text, letters, or watermarks inside the image.`;
+    const imagePromptText = `Figurative, literal narrative scene depicting real recognizable characters and setting: ${imagePrompt}. Visual style: ${styleDesc}. Cohesive color palette: ${palette.join(', ')}. Never use abstract geometric shapes, hexagons, or floating cubes. Leave the lower 20% slightly calmer/darker for crisp subtitle readability. No text, letters, or watermarks inside the image.`;
     const { result: imgRes, modelUsed } = await callWithRetryAndFallback(
       ['gemini-2.5-flash-image'],
       (model) =>
@@ -491,25 +503,28 @@ export async function generateSceneVisual(body: Record<string, unknown>) {
     );
   }
 
-  // Fallback chain: rich, detailed art-directed multi-layered SVG across text models
-  const svgPrompt = `Create a richly detailed, vibrant, museum-grade multi-layered SVG editorial illustration for Scene ${Number(sceneIndex ?? 0) + 1} of ${Number(totalScenes ?? 12)}.
+  // Fallback chain: rich, detailed figurative multi-layered SVG across text models
+  const svgPrompt = `Create a richly detailed, figurative narrative SVG editorial illustration for Scene ${Number(sceneIndex ?? 0) + 1} of ${Number(totalScenes ?? 12)}.
 
 Canvas dimensions: viewBox="0 0 ${width} ${height}" width="${width}" height="${height}".
 Visual Style: ${styleDesc}.
-Base Color Palette (supplement with warm highlights, glowing rim lights, and deep shadows): ${palette.join(', ')}.
-Scene Narrative to Illustrate Clearly: ${imagePrompt}
+Base Color Palette (supplement with warm highlights, golden rim lights, skin/cloth tones, and deep atmospheric shadows): ${palette.join(', ')}.
+Scene Narrative to Illustrate LITERALLY AND FIGURATIVELY: ${imagePrompt}
 
-ART DIRECTION & VISUAL RICHNESS REQUIREMENTS:
-1. Make the focal subject immediately recognizable and visually striking in the upper-middle zone (y = 180 to ${Math.round(height * 0.68)}). Avoid empty blank backgrounds!
-2. Include at least 20 distinct SVG shapes/elements across 5 layers:
-   - Layer 1: Multi-stop atmospheric sky/backdrop (<linearGradient> + <radialGradient> sun/moon/light source glow).
-   - Layer 2: Distant silhouettes (mountains, city skyline, clouds, or rolling terrain).
-   - Layer 3: Midground architecture, trees, structures, or atmospheric light rays (<polygon> beams with low opacity).
-   - Layer 4: Detailed foreground focal objects/characters/machinery matching the exact scene description, with highlights, shadows, windows, or details.
-   - Layer 5: Subtle atmospheric accents (stars, drifting dust/wind lines, reflections) while keeping the bottom 24% dark/clean for subtitle readability.
-3. STRICT VALID XML: close every opened tag cleanly, no unescaped &, NO <text>, NO <tspan>, NO <image>, NO external URLs, NO <script>.
-4. Use unique IDs prefixed with "s${Number(sceneId || 1)}_".
-5. Return JSON with field "svg_markup".`;
+CRITICAL SUBJECT & ART DIRECTION RULES:
+1. FIGURATIVE CHARACTERS & REAL SETTING ONLY: You MUST draw recognizable human characters, historical/biblical figures, winged messengers, travelers, animals, trees, buildings, or landscapes directly depicting "${imagePrompt}".
+   - FORBIDDEN: NO abstract geometric shapes, NO floating hexagons, NO cubes, NO polyhedra, NO diamonds, NO abstract corporate symbols or charts!
+   - If the scene depicts a character (e.g., Jacob, Esau, a person overcoming fear, travelers, angels), draw clear organic <path> silhouettes and layered clothing/cloaks/heads/arms/staffs/wings/postures with expressive rim-light highlights so any viewer immediately recognizes who and what is happening!
+2. Frame the main characters and action clearly in the upper-middle zone (y = 160 to ${Math.round(height * 0.72)}). Keep the bottom 24% dark/calm for subtitle legibility.
+3. Include 25 to 45 distinct SVG shapes/elements across 5 rich layers:
+   - Layer 1: Atmospheric sky/backdrop (<linearGradient> + glowing sun/moon/dawn <radialGradient>).
+   - Layer 2: Distant mountains, desert dunes, valleys, city skyline, or clouds.
+   - Layer 3: Midground trees, tents, stone paths, architecture, or dramatic light rays (<polygon> sunbeams with low opacity).
+   - Layer 4: Detailed foreground characters/people/animals/props from the narrative with layered robes, heads, hair/beards, staffs, lanterns, wings, or expressive gestures and rim lighting.
+   - Layer 5: Subtle atmospheric accents (stars, dust motes, birds/butterflies, wind lines, water reflections).
+4. STRICT VALID XML: close every opened tag cleanly, no unescaped &, NO <text>, NO <tspan>, NO <image>, NO external URLs, NO <script>.
+5. Use unique IDs prefixed with "s${Number(sceneId || 1)}_".
+6. Return JSON with field "svg_markup".`;
 
   try {
     const { result: svgRes, modelUsed } = await callWithRetryAndFallback(

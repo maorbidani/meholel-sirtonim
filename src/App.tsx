@@ -55,7 +55,7 @@ export default function App() {
   const [activeStep, setActiveStep] = useState<StudioStep>('input');
   const [article, setArticle] = useState('');
   const [aspectRatio, setAspectRatio] = useState<AspectRatio>('9:16');
-  const [voiceStyle, setVoiceStyle] = useState<VoiceStyle>('warm_female');
+  const [voiceStyle, setVoiceStyle] = useState<VoiceStyle>('dramatic_deep');
   const [visualStyle, setVisualStyle] = useState<VisualStyle>('cinematic_realism');
 
   const [videoTitleHe, setVideoTitleHe] = useState('');
@@ -82,6 +82,7 @@ export default function App() {
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTimeSec, setCurrentTimeSec] = useState(0);
   const [showEnglishHint, setShowEnglishHint] = useState(false);
+  const [highlightActiveWord] = useState(false);
   const combinedAudioRef = useRef<AudioBuffer | null>(null);
   const audioSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const playStartWallRef = useRef<number>(0);
@@ -525,6 +526,7 @@ export default function App() {
         bitmaps,
         title: videoTitleHe || 'whatsapp-video',
         showEnglishHint,
+        highlightActiveWord,
         onProgress: (pct, label) => {
           setExportProgress(pct);
           setExportStageLabel(label);
@@ -685,6 +687,7 @@ export default function App() {
                 currentTimeSec={currentTimeSec}
                 isPlaying={isPlaying}
                 showEnglishHint={showEnglishHint}
+                highlightActiveWord={highlightActiveWord}
                 isExporting={isExporting}
                 exportProgress={exportProgress}
                 exportStageLabel={exportStageLabel}
