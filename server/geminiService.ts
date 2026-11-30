@@ -65,7 +65,12 @@ export function createApiHandler(
 }
 
 function getAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const rawKey =
+    process.env.GEMINI_API_KEY ||
+    process.env.GOOGLE_API_KEY ||
+    process.env.GOOGLE_GENERATIVE_AI_API_KEY ||
+    '';
+  const apiKey = rawKey.trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     throw new Error('מפתח GEMINI_API_KEY חסר או לא הוגדר במשתני הסביבה בשרת.');
   }
@@ -79,28 +84,67 @@ function getAiClient(): GoogleGenAI {
   });
 }
 
-async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
-  let lastErr: unknown;
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      return await fn();
-    } catch (err: unknown) {
-      lastErr = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      const isTransient =
-        msg.includes('429') ||
-        msg.includes('503') ||
-        msg.includes('RESOURCE_EXHAUSTED') ||
-        msg.includes('UNAVAILABLE') ||
-        msg.includes('DEADLINE_EXCEEDED');
-      if (!isTransient || attempt === maxAttempts) {
-        throw err;
+function isRetryableOverloadOrQuota(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    msg.includes('503') ||
+    msg.includes('UNAVAILABLE') ||
+    msg.includes('high demand') ||
+    msg.includes('429') ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('DEADLINE_EXCEEDED') ||
+    msg.includes('404') ||
+    msg.includes('NOT_FOUND')
+  );
+}
+
+/**
+ * Retries a model call up to 3 times with increasing backoff on 503/UNAVAILABLE/429.
+ * If all attempts on the primary model fail, automatically cascades through fallback models.
+ */
+async function callWithRetryAndFallback<T>(
+  models: string[],
+  invoke: (model: string) => Promise<T>
+): Promise<{ result: T; modelUsed: string; fallbackUsed: boolean }> {
+  let lastError: unknown;
+
+  for (let mIdx = 0; mIdx < models.length; mIdx++) {
+    const model = models[mIdx];
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const result = await invoke(model);
+        return {
+          result,
+          modelUsed: model,
+          fallbackUsed: mIdx > 0,
+        };
+      } catch (err: unknown) {
+        lastError = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn(
+          `[Gemini] model=${model} attempt=${attempt}/3 failed: ${msg.slice(0, 180)}`
+        );
+
+        const retryable = isRetryableOverloadOrQuota(err);
+        if (!retryable) {
+          // Non-transient error (e.g. invalid API key 403/400) -> stop immediately
+          if (msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED')) {
+            throw err;
+          }
+          // Otherwise break to next fallback model
+          break;
+        }
+
+        // Wait with increasing delay before next retry (650ms, 1300ms)
+        if (attempt < 3) {
+          const delayMs = 650 * Math.pow(2, attempt - 1);
+          await new Promise((r) => setTimeout(r, delayMs));
+        }
       }
-      const delayMs = 900 * Math.pow(2, attempt - 1);
-      await new Promise((r) => setTimeout(r, delayMs));
     }
   }
-  throw lastErr;
+
+  throw lastError;
 }
 
 const VOICE_MAP: Record<
@@ -227,54 +271,63 @@ CRITICAL CONSTRAINTS:
 5. Provide 'video_title_he': a crisp 3-7 word Hebrew title summarizing the video.
 6. Provide 'color_palette': an array of 3 cohesive hex color codes (e.g. ["#0F172A", "#1E3A5F", "#EAB308"]) unifying the scenes visually.`;
 
-  const response = await withRetry(() =>
-    ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: `Please adapt the following Hebrew article into a ${chosenRatio} video script narrated in English (${chosenVoice} voice style) with ${chosenVisual} visuals:\n\n${boundedArticle}`,
-      config: {
-        systemInstruction,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            video_title_he: {
-              type: Type.STRING,
-              description: 'Short Hebrew title for the video.',
-            },
-            color_palette: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-              description: '3 cohesive hex colors for the visual series.',
-            },
-            scenes: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  scene_id: { type: Type.INTEGER },
-                  english_narration: { type: Type.STRING },
-                  image_prompt: { type: Type.STRING },
-                  word_pairs: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        en: { type: Type.STRING },
-                        he: { type: Type.STRING },
+  const textModels = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-2.5-flash'];
+
+  const { result: response, modelUsed, fallbackUsed } = await callWithRetryAndFallback(
+    textModels,
+    (model) => {
+      const supportsThinkingLevel =
+        model.startsWith('gemini-4') || model.startsWith('gemini-3');
+      return ai.models.generateContent({
+        model,
+        contents: `Please adapt the following Hebrew article into a ${chosenRatio} video script narrated in English (${chosenVoice} voice style) with ${chosenVisual} visuals:\n\n${boundedArticle}`,
+        config: {
+          systemInstruction,
+          ...(supportsThinkingLevel
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+            : {}),
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              video_title_he: {
+                type: Type.STRING,
+                description: 'Short Hebrew title for the video.',
+              },
+              color_palette: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+                description: '3 cohesive hex colors for the visual series.',
+              },
+              scenes: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    scene_id: { type: Type.INTEGER },
+                    english_narration: { type: Type.STRING },
+                    image_prompt: { type: Type.STRING },
+                    word_pairs: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          en: { type: Type.STRING },
+                          he: { type: Type.STRING },
+                        },
+                        required: ['en', 'he'],
                       },
-                      required: ['en', 'he'],
                     },
                   },
+                  required: ['scene_id', 'english_narration', 'image_prompt', 'word_pairs'],
                 },
-                required: ['scene_id', 'english_narration', 'image_prompt', 'word_pairs'],
               },
             },
+            required: ['video_title_he', 'color_palette', 'scenes'],
           },
-          required: ['video_title_he', 'color_palette', 'scenes'],
         },
-      },
-    })
+      });
+    }
   );
 
   const parsed = JSON.parse((response.text ?? '{}').trim());
@@ -294,6 +347,8 @@ CRITICAL CONSTRAINTS:
         ? parsed.color_palette.slice(0, 3)
         : ['#0F172A', '#1E3A5F', '#10B981'],
     total_english_words: totalWords,
+    model_used: modelUsed,
+    fallback_used: fallbackUsed,
     scenes: parsed.scenes,
   };
 }
@@ -315,8 +370,9 @@ export async function generateSceneVisual(body: Record<string, unknown>) {
     throw err;
   }
 
+  const chosenRatio = aspectRatio === '1:1' ? '1:1' : '9:16';
   const width = 1080;
-  const height = aspectRatio === '1:1' ? 1080 : 1920;
+  const height = chosenRatio === '1:1' ? 1080 : 1920;
   const styleDesc =
     VISUAL_STYLE_DESCRIPTIONS[String(visualStyle)] ??
     VISUAL_STYLE_DESCRIPTIONS.cinematic_realism;
@@ -327,51 +383,84 @@ export async function generateSceneVisual(body: Record<string, unknown>) {
 
   const ai = getAiClient();
 
-  const prompt = `Create a rich, museum-grade, multi-layered SVG artwork illustration for Scene ${Number(sceneIndex ?? 0) + 1} of ${Number(totalScenes ?? 12)}.
+  // Attempt 1: Try native image generation model (gemini-2.5-flash-image) with 3x retry
+  try {
+    const imagePromptText = `${imagePrompt}. Visual style: ${styleDesc}. Cohesive color palette: ${palette.join(', ')}. Leave the lower 20% slightly calmer/darker for crisp subtitle readability. No text, letters, or watermarks inside the image.`;
+    const { result: imgRes, modelUsed } = await callWithRetryAndFallback(
+      ['gemini-2.5-flash-image'],
+      (model) =>
+        ai.models.generateContent({
+          model,
+          contents: { parts: [{ text: imagePromptText }] },
+          config: {
+            imageConfig: {
+              aspectRatio: chosenRatio,
+            },
+          },
+        })
+    );
+
+    for (const part of imgRes.candidates?.[0]?.content?.parts ?? []) {
+      if (part.inlineData?.data) {
+        const mime = part.inlineData.mimeType ?? 'image/png';
+        return {
+          visualUrl: `data:${mime};base64,${part.inlineData.data}`,
+          modelUsed,
+        };
+      }
+    }
+  } catch (imgErr) {
+    console.warn(
+      `Raster image generation unavailable for scene ${sceneId}, falling back to art-directed SVG:`,
+      imgErr instanceof Error ? imgErr.message.slice(0, 160) : imgErr
+    );
+  }
+
+  // Fallback chain: art-directed multi-layered SVG across text models
+  const svgPrompt = `Create a rich, museum-grade, multi-layered SVG artwork illustration for Scene ${Number(sceneIndex ?? 0) + 1} of ${Number(totalScenes ?? 12)}.
 
 Canvas dimensions: viewBox="0 0 ${width} ${height}" width="${width}" height="${height}".
 Visual Style: ${styleDesc}.
-Cohesive Color Palette to anchor the artwork (you may use rich tints, shades, and complementary atmospheric tones around these): ${palette.join(', ')}.
+Cohesive Color Palette to anchor the artwork: ${palette.join(', ')}.
 Scene Description: ${imagePrompt}
 
 ART DIRECTION & TECHNICAL REQUIREMENTS:
 1. Build genuine visual depth with at least 4 distinct layers:
-   - Layer 1: Atmospheric sky/background gradient (<linearGradient> and/or <radialGradient> with smooth multi-stop transitions).
-   - Layer 2: Far environment (horizon, distant skyline, mountains, interior architecture, or abstract light fields).
-   - Layer 3: Midground environmental framing and lighting beams/atmospheric haze.
-   - Layer 4: Detailed focal subject(s) in the upper 65% of the frame (leave the bottom 25% darker/calmer so white/yellow subtitles remain super legible!).
-2. Use rich SVG geometry (<path>, <circle>, <ellipse>, <polygon>, <rect>, <g>) with gradients, soft opacity layering, and style-appropriate SVG filters (<filter> with feGaussianBlur for soft lighting or watercolor washes; crisp faceted polygons with specular highlights for Modern 3D; bold geometric planes for Minimalist Editorial; dramatic rim-lit silhouettes and atmospheric glow for Cinematic Realism).
-3. STRICTLY FORBIDDEN:
-   - NO <text> or <tspan> elements anywhere in the SVG.
-   - NO <image> tags, NO external URLs (http/https), NO <script>, NO <foreignObject>.
-   - Use unique gradient/filter IDs prefixed with "s${Number(sceneId || 1)}_" so multiple SVGs never collide.
-4. Return JSON with a single field "svg_markup" containing the complete, valid <svg ...>...</svg> string.`;
+   - Layer 1: Atmospheric sky/background gradient (<linearGradient> / <radialGradient>).
+   - Layer 2: Far environment (horizon, skyline, mountains, or architecture).
+   - Layer 3: Midground environmental framing and atmospheric lighting.
+   - Layer 4: Detailed focal subject(s) in the upper 65% of the frame (keep bottom 25% calmer for subtitles).
+2. NO <text>, NO <tspan>, NO <image>, NO external URLs, NO <script>.
+3. Use unique IDs prefixed with "s${Number(sceneId || 1)}_".
+4. Return JSON with field "svg_markup".`;
 
-  let finalSvg: string | null = null;
   try {
-    const response = await withRetry(() =>
-      ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: prompt,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              svg_markup: {
-                type: Type.STRING,
-                description:
-                  'Valid standalone <svg>...</svg> markup with no text or external URLs.',
+    const { result: svgRes, modelUsed } = await callWithRetryAndFallback(
+      ['gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-2.5-flash'],
+      (model) => {
+        const supportsThinkingLevel =
+          model.startsWith('gemini-4') || model.startsWith('gemini-3');
+        return ai.models.generateContent({
+          model,
+          contents: svgPrompt,
+          config: {
+            ...(supportsThinkingLevel
+              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+              : {}),
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                svg_markup: { type: Type.STRING },
               },
+              required: ['svg_markup'],
             },
-            required: ['svg_markup'],
           },
-        },
-      })
+        });
+      }
     );
 
-    const rawText = (response.text ?? '').trim();
+    const rawText = (svgRes.text ?? '').trim();
     let candidateSvg = '';
     try {
       const parsed = JSON.parse(rawText);
@@ -379,14 +468,19 @@ ART DIRECTION & TECHNICAL REQUIREMENTS:
     } catch {
       candidateSvg = rawText;
     }
-    finalSvg = sanitizeSvg(candidateSvg, width, height);
+    const cleanSvg = sanitizeSvg(candidateSvg, width, height);
+    return {
+      visualUrl: `data:image/svg+xml;base64,${Buffer.from(cleanSvg, 'utf8').toString('base64')}`,
+      modelUsed: `${modelUsed} (SVG)`,
+    };
   } catch (innerErr) {
-    console.warn(`Scene ${sceneId} SVG generation fell back:`, innerErr);
-    finalSvg = buildFallbackSvg(width, height, palette, Number(sceneId || 1));
+    console.warn(`Scene ${sceneId} SVG generation fell back to procedural:`, innerErr);
+    const fallbackSvg = buildFallbackSvg(width, height, palette, Number(sceneId || 1));
+    return {
+      visualUrl: `data:image/svg+xml;base64,${Buffer.from(fallbackSvg, 'utf8').toString('base64')}`,
+      modelUsed: 'procedural-fallback-svg',
+    };
   }
-
-  const svgDataUrl = `data:image/svg+xml;base64,${Buffer.from(finalSvg, 'utf8').toString('base64')}`;
-  return { visualUrl: svgDataUrl };
 }
 
 export async function generateSceneAudio(body: Record<string, unknown>) {
@@ -400,31 +494,33 @@ export async function generateSceneAudio(body: Record<string, unknown>) {
   const voiceConfig = VOICE_MAP[String(voiceStyle)] ?? VOICE_MAP.warm_female;
   const ai = getAiClient();
 
-  const response = await withRetry(() =>
-    ai.models.generateContent({
-      model: 'gemini-3.8-flash-lite-tts',
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            {
-              text: text.trim(),
-              speechMetadata: {
-                style: voiceConfig.style,
+  const { result: response, modelUsed } = await callWithRetryAndFallback(
+    ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'],
+    (model) =>
+      ai.models.generateContent({
+        model,
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: text.trim(),
+                speechMetadata: {
+                  style: voiceConfig.style,
+                },
               },
+            ],
+          },
+        ],
+        config: {
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: voiceConfig.voiceName },
             },
-          ],
-        },
-      ],
-      config: {
-        responseModalities: ['AUDIO'],
-        speechConfig: {
-          voiceConfig: {
-            prebuiltVoiceConfig: { voiceName: voiceConfig.voiceName },
           },
         },
-      },
-    })
+      })
   );
 
   const parts = response.candidates?.[0]?.content?.parts ?? [];
@@ -439,5 +535,6 @@ export async function generateSceneAudio(body: Record<string, unknown>) {
   return {
     audioBase64: base64Audio,
     mimeType,
+    modelUsed,
   };
 }

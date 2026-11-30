@@ -25,7 +25,20 @@ export async function preloadSceneBitmap(
         reject(new Error('Could not initialize offscreen canvas'));
         return;
       }
-      ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
+      const srcAspect = img.naturalWidth / Math.max(1, img.naturalHeight);
+      const dstAspect = targetWidth / targetHeight;
+      let sx = 0;
+      let sy = 0;
+      let sw = img.naturalWidth;
+      let sh = img.naturalHeight;
+      if (srcAspect > dstAspect) {
+        sw = img.naturalHeight * dstAspect;
+        sx = (img.naturalWidth - sw) / 2;
+      } else if (srcAspect < dstAspect) {
+        sh = img.naturalWidth / dstAspect;
+        sy = (img.naturalHeight - sh) / 2;
+      }
+      ctx.drawImage(img, sx, sy, sw, sh, 0, 0, targetWidth, targetHeight);
       resolve(offscreen);
     };
     img.onerror = () => {

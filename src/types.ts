@@ -39,6 +39,8 @@ export interface SceneItem {
   /** Status flags for progressive UI */
   visualStatus: 'idle' | 'loading' | 'ready' | 'error';
   audioStatus: 'idle' | 'loading' | 'ready' | 'error';
+  visualModelUsed?: string;
+  audioModelUsed?: string;
   errorMessage?: string;
 }
 
@@ -46,6 +48,8 @@ export interface GeneratedScriptResponse {
   video_title_he: string;
   color_palette: string[];
   total_english_words: number;
+  model_used: string;
+  fallback_used?: boolean;
   scenes: Array<{
     scene_id: number;
     english_narration: string;

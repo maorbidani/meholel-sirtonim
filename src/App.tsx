@@ -27,6 +27,28 @@ import { GenerationProgress } from './components/GenerationProgress';
 import { VideoPreviewPlayer } from './components/VideoPreviewPlayer';
 import { SceneEditorList } from './components/SceneEditorList';
 
+async function postJson<T>(url: string, body: unknown): Promise<T> {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const rawText = await res.text();
+  let parsed: unknown = null;
+  try {
+    parsed = rawText ? JSON.parse(rawText) : {};
+  } catch {
+    throw new Error(
+      `שגיאת תקשורת מול השרת (${res.status}): התקבלה תשובה לא תקינה מהשרת. אנא נסו שוב בעוד מספר שניות.`
+    );
+  }
+  const obj = parsed as { error?: string } & T;
+  if (!res.ok) {
+    throw new Error(obj?.error || `שגיאת שרת (${res.status})`);
+  }
+  return obj;
+}
+
 export default function App() {
   const [activeStep, setActiveStep] = useState<StudioStep>('input');
   const [article, setArticle] = useState('');
@@ -35,6 +57,8 @@ export default function App() {
   const [visualStyle, setVisualStyle] = useState<VisualStyle>('cinematic_realism');
 
   const [videoTitleHe, setVideoTitleHe] = useState('');
+  const [scriptModelUsed, setScriptModelUsed] = useState<string>('');
+  const [scriptFallbackUsed, setScriptFallbackUsed] = useState(false);
   const [colorPalette, setColorPalette] = useState<string[]>([
     '#0F172A',
     '#1E3A5F',
@@ -104,7 +128,6 @@ export default function App() {
     ): Promise<SceneItem> => {
       const { width, height } = getCanvasDimensions(chosenRatio);
 
-      // Update status to loading
       setScenes((prev) =>
         prev.map((s) =>
           s.scene_id === scene.scene_id
@@ -113,43 +136,31 @@ export default function App() {
         )
       );
 
-      // Run visual and TTS audio in parallel for this scene
       const [visualOutcome, audioOutcome] = await Promise.allSettled([
-        fetch('/api/scene-visual', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            sceneId: scene.scene_id,
-            imagePrompt: scene.image_prompt,
-            visualStyle: chosenVisual,
-            aspectRatio: chosenRatio,
-            colorPalette: palette,
-            sceneIndex: index,
-            totalScenes: total,
-          }),
-        }).then(async (res) => {
-          const data = await res.json();
-          if (!res.ok) throw new Error(data.error || 'Visual generation failed');
-          return data.visualUrl as string;
+        postJson<{ visualUrl: string; modelUsed?: string }>('/api/scene-visual', {
+          sceneId: scene.scene_id,
+          imagePrompt: scene.image_prompt,
+          visualStyle: chosenVisual,
+          aspectRatio: chosenRatio,
+          colorPalette: palette,
+          sceneIndex: index,
+          totalScenes: total,
         }),
-        fetch('/api/scene-audio', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
+        postJson<{ audioBase64: string; mimeType: string; modelUsed?: string }>(
+          '/api/scene-audio',
+          {
             text: scene.english_narration,
             voiceStyle: chosenVoice,
-          }),
-        }).then(async (res) => {
-          const data = await res.json();
-          if (!res.ok) throw new Error(data.error || 'Audio generation failed');
-          return data as { audioBase64: string; mimeType: string };
-        }),
+          }
+        ),
       ]);
 
       let visualUrl: string | null = scene.visualUrl;
+      let visualModelUsed = scene.visualModelUsed;
       let visualStatus: SceneItem['visualStatus'] = 'error';
       if (visualOutcome.status === 'fulfilled') {
-        visualUrl = visualOutcome.value;
+        visualUrl = visualOutcome.value.visualUrl;
+        visualModelUsed = visualOutcome.value.modelUsed;
         visualStatus = 'ready';
         try {
           const bmp = await preloadSceneBitmap(visualUrl, width, height);
@@ -165,6 +176,7 @@ export default function App() {
 
       let audioBase64: string | null = scene.audioBase64;
       let audioMimeType = scene.audioMimeType;
+      let audioModelUsed = scene.audioModelUsed;
       let audioBuffer: AudioBuffer | null = scene.audioBuffer ?? null;
       let durationSec = scene.durationSec;
       let wordPairs = scene.word_pairs;
@@ -173,6 +185,7 @@ export default function App() {
       if (audioOutcome.status === 'fulfilled') {
         audioBase64 = audioOutcome.value.audioBase64;
         audioMimeType = audioOutcome.value.mimeType;
+        audioModelUsed = audioOutcome.value.modelUsed;
         audioBuffer = await decodeAudioBase64(audioBase64, audioMimeType);
         durationSec = audioBuffer.duration;
         wordPairs = computeWordTimings(
@@ -186,9 +199,11 @@ export default function App() {
       const updatedScene: SceneItem = {
         ...scene,
         visualUrl,
+        visualModelUsed,
         visualStatus,
         audioBase64,
         audioMimeType,
+        audioModelUsed,
         audioBuffer,
         durationSec,
         word_pairs: wordPairs,
@@ -218,12 +233,13 @@ export default function App() {
     return { timedScenes, total };
   }, []);
 
-  // Main Pipeline Trigger
   const handleStartGeneration = async () => {
     if (article.trim().length < 40) return;
     stopPlayback();
     setErrorMessage(null);
     setExportSuccessNotice(null);
+    setScriptModelUsed('');
+    setScriptFallbackUsed(false);
     setIsGenerating(true);
     setActiveStep('generating');
     setScenes([]);
@@ -233,26 +249,17 @@ export default function App() {
     setGenerationStage('שלב 1 מתוך 2: מעבד את המאמר לתסריט אנגלי ומיישר כתוביות בעברית...');
 
     try {
-      const scriptRes = await fetch('/api/script', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          article,
-          aspectRatio,
-          voiceStyle,
-          visualStyle,
-        }),
+      const scriptData = await postJson<GeneratedScriptResponse>('/api/script', {
+        article,
+        aspectRatio,
+        voiceStyle,
+        visualStyle,
       });
-
-      const scriptData = (await scriptRes.json()) as GeneratedScriptResponse & {
-        error?: string;
-      };
-      if (!scriptRes.ok) {
-        throw new Error(scriptData.error || 'שגיאה בבניית התסריט');
-      }
 
       setVideoTitleHe(scriptData.video_title_he);
       setColorPalette(scriptData.color_palette);
+      setScriptModelUsed(scriptData.model_used || 'gemini-4-hydrogen');
+      setScriptFallbackUsed(Boolean(scriptData.fallback_used));
 
       const initialScenes: SceneItem[] = scriptData.scenes.map((s) => ({
         scene_id: s.scene_id,
@@ -279,10 +286,9 @@ export default function App() {
       setScenes(initialScenes);
       setGenerationProgress(18);
       setGenerationStage(
-        `שלב 2 מתוך 2: מפיק איורים וקריינות באנגלית עבור ${initialScenes.length} סצנות...`
+        `שלב 2 מתוך 2: מפיק תמונות וקריינות באנגלית עבור ${initialScenes.length} סצנות...`
       );
 
-      // Process scenes in gentle concurrency batches of 3 to avoid saturating rate limits
       const results: SceneItem[] = [...initialScenes];
       let completed = 0;
       const batchSize = 3;
@@ -353,10 +359,9 @@ export default function App() {
     const scene = scenes[idx];
     setRegeneratingVisualIds((prev) => new Set(prev).add(sceneId));
     try {
-      const res = await fetch('/api/scene-visual', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const data = await postJson<{ visualUrl: string; modelUsed?: string }>(
+        '/api/scene-visual',
+        {
           sceneId: scene.scene_id,
           imagePrompt: scene.image_prompt,
           visualStyle,
@@ -364,10 +369,8 @@ export default function App() {
           colorPalette,
           sceneIndex: idx,
           totalScenes: scenes.length,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to regenerate visual');
+        }
+      );
 
       const { width, height } = getCanvasDimensions(aspectRatio);
       const bmp = await preloadSceneBitmap(data.visualUrl, width, height);
@@ -379,7 +382,12 @@ export default function App() {
       setScenes((prev) =>
         prev.map((s) =>
           s.scene_id === sceneId
-            ? { ...s, visualUrl: data.visualUrl, visualStatus: 'ready' }
+            ? {
+                ...s,
+                visualUrl: data.visualUrl,
+                visualModelUsed: data.modelUsed,
+                visualStatus: 'ready',
+              }
             : s
         )
       );
@@ -413,7 +421,6 @@ export default function App() {
     );
   };
 
-  // Playback Loop
   const startPlaybackFrom = useCallback(
     async (startOffsetSec: number) => {
       stopPlayback();
@@ -521,6 +528,13 @@ export default function App() {
     scenes.length > 0 &&
     scenes.every((s) => s.visualStatus === 'ready' && s.audioStatus === 'ready');
 
+  const activeVisualModels = Array.from(
+    new Set(scenes.map((s) => s.visualModelUsed).filter(Boolean))
+  ).join(', ');
+  const activeAudioModels = Array.from(
+    new Set(scenes.map((s) => s.audioModelUsed).filter(Boolean))
+  ).join(', ');
+
   const handleTopBarPrimaryAction = () => {
     if (activeStep === 'editor') {
       handleExportMp4();
@@ -566,6 +580,8 @@ export default function App() {
           overallProgress={generationProgress}
           scenes={scenes}
           isRunning={isGenerating}
+          scriptModelUsed={scriptModelUsed}
+          scriptFallbackUsed={scriptFallbackUsed}
           onRetryScene={handleRetryScene}
           onContinueToEditor={() => setActiveStep('editor')}
           onBackToInput={() => setActiveStep('input')}
@@ -574,7 +590,6 @@ export default function App() {
 
       {activeStep === 'editor' && (
         <main className="max-w-[1440px] w-full mx-auto px-6 py-6 flex-1">
-          {/* Header Metadata Bar */}
           <div className="mb-6 flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-200 pb-4">
             <div>
               <h1 className="text-xl md:text-2xl font-extrabold text-slate-900">
@@ -586,8 +601,24 @@ export default function App() {
                 <span>משך כולל: {Math.round(totalDurationSec)} שניות</span>
                 <span aria-hidden="true">·</span>
                 <span>פורמט {aspectRatio}</span>
-                <span aria-hidden="true">·</span>
-                <span>כתוביות עבריות מסונכרנות מילה-במילה</span>
+                {scriptModelUsed && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono-tabular">תסריט: {scriptModelUsed}</span>
+                  </>
+                )}
+                {activeVisualModels && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono-tabular">תמונות: {activeVisualModels}</span>
+                  </>
+                )}
+                {activeAudioModels && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono-tabular">קריינות: {activeAudioModels}</span>
+                  </>
+                )}
               </div>
             </div>
 
@@ -616,7 +647,6 @@ export default function App() {
             </div>
           )}
 
-          {/* Split View: Canvas Player + Editable Scene List */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
             <div className="lg:col-span-5">
               <VideoPreviewPlayer

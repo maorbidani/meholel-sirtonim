@@ -70,6 +70,7 @@ export const SceneEditorList: React.FC<SceneEditorListProps> = ({
                   <span className="text-xs font-mono-tabular text-slate-500">
                     {formatTimecode(scene.globalStartSec)} –{' '}
                     {formatTimecode(scene.globalEndSec)} ({scene.durationSec.toFixed(1)}ש)
+                    {scene.visualModelUsed ? ` · ${scene.visualModelUsed}` : ''}
                   </span>
                 </div>
 

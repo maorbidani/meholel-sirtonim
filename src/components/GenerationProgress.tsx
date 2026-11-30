@@ -8,6 +8,8 @@ interface GenerationProgressProps {
   overallProgress: number;
   scenes: SceneItem[];
   isRunning: boolean;
+  scriptModelUsed?: string;
+  scriptFallbackUsed?: boolean;
   onRetryScene: (sceneId: number) => void;
   onContinueToEditor: () => void;
   onBackToInput: () => void;
@@ -19,6 +21,8 @@ export const GenerationProgress: React.FC<GenerationProgressProps> = ({
   overallProgress,
   scenes,
   isRunning,
+  scriptModelUsed,
+  scriptFallbackUsed,
   onRetryScene,
   onContinueToEditor,
   onBackToInput,
@@ -27,6 +31,8 @@ export const GenerationProgress: React.FC<GenerationProgressProps> = ({
     (s) => s.visualStatus === 'ready' && s.audioStatus === 'ready'
   ).length;
   const allReady = scenes.length > 0 && readyCount === scenes.length && !isRunning;
+  const activeVisualModel = scenes.find((s) => s.visualModelUsed)?.visualModelUsed;
+  const activeAudioModel = scenes.find((s) => s.audioModelUsed)?.audioModelUsed;
 
   return (
     <main className="max-w-[1200px] mx-auto px-6 py-10">
@@ -37,6 +43,28 @@ export const GenerationProgress: React.FC<GenerationProgressProps> = ({
               {videoTitleHe || 'מפיק את הסרטון מהמאמר...'}
             </h1>
             <p className="mt-1 text-sm text-slate-600">{stageLabel}</p>
+            {(scriptModelUsed || activeVisualModel || activeAudioModel) && (
+              <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-slate-500 font-mono-tabular">
+                {scriptModelUsed && (
+                  <span>
+                    תסריט: {scriptModelUsed}
+                    {scriptFallbackUsed ? ' (מודל חלופי)' : ''}
+                  </span>
+                )}
+                {activeVisualModel && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>תמונות: {activeVisualModel}</span>
+                  </>
+                )}
+                {activeAudioModel && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>קריינות: {activeAudioModel}</span>
+                  </>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="flex items-center gap-3">
