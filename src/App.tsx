@@ -17,7 +17,9 @@ import {
 } from './lib/audioTiming';
 import {
   type BitmapCache,
+  buildFallbackCanvas,
   getCanvasDimensions,
+  isValidSvgDataUrl,
   preloadSceneBitmap,
 } from './lib/canvasRenderer';
 import { exportWhatsAppVideo } from './lib/videoExporter';
@@ -158,20 +160,30 @@ export default function App() {
       let visualUrl: string | null = scene.visualUrl;
       let visualModelUsed = scene.visualModelUsed;
       let visualStatus: SceneItem['visualStatus'] = 'error';
+      const sceneErrors: string[] = [];
+
       if (visualOutcome.status === 'fulfilled') {
-        visualUrl = visualOutcome.value.visualUrl;
+        let candidateUrl = visualOutcome.value.visualUrl;
         visualModelUsed = visualOutcome.value.modelUsed;
-        visualStatus = 'ready';
-        try {
-          const bmp = await preloadSceneBitmap(visualUrl, width, height);
-          setBitmaps((prev) => {
-            const next = new Map(prev);
-            next.set(visualUrl!, bmp);
-            return next;
-          });
-        } catch {
-          // keep URL even if bitmap cache warns
+        if (!isValidSvgDataUrl(candidateUrl)) {
+          const fallbackCanvas = buildFallbackCanvas(width, height, scene.scene_id);
+          candidateUrl = fallbackCanvas.toDataURL('image/png');
+          visualModelUsed = 'canvas-fallback';
         }
+        visualUrl = candidateUrl;
+        visualStatus = 'ready';
+        const bmp = await preloadSceneBitmap(visualUrl, width, height, scene.scene_id);
+        setBitmaps((prev) => {
+          const next = new Map(prev);
+          next.set(visualUrl!, bmp);
+          return next;
+        });
+      } else {
+        const reason =
+          visualOutcome.reason instanceof Error
+            ? visualOutcome.reason.message
+            : String(visualOutcome.reason);
+        sceneErrors.push(`תמונה: ${reason}`);
       }
 
       let audioBase64: string | null = scene.audioBase64;
@@ -183,17 +195,28 @@ export default function App() {
       let audioStatus: SceneItem['audioStatus'] = 'error';
 
       if (audioOutcome.status === 'fulfilled') {
-        audioBase64 = audioOutcome.value.audioBase64;
-        audioMimeType = audioOutcome.value.mimeType;
-        audioModelUsed = audioOutcome.value.modelUsed;
-        audioBuffer = await decodeAudioBase64(audioBase64, audioMimeType);
-        durationSec = audioBuffer.duration;
-        wordPairs = computeWordTimings(
-          scene.word_pairs.map((wp) => ({ en: wp.en, he: wp.he })),
-          scene.scene_id,
-          audioBuffer
-        );
-        audioStatus = 'ready';
+        try {
+          audioBase64 = audioOutcome.value.audioBase64;
+          audioMimeType = audioOutcome.value.mimeType;
+          audioModelUsed = audioOutcome.value.modelUsed;
+          audioBuffer = await decodeAudioBase64(audioBase64, audioMimeType);
+          durationSec = audioBuffer.duration;
+          wordPairs = computeWordTimings(
+            scene.word_pairs.map((wp) => ({ en: wp.en, he: wp.he })),
+            scene.scene_id,
+            audioBuffer
+          );
+          audioStatus = 'ready';
+        } catch (decodeErr) {
+          const msg = decodeErr instanceof Error ? decodeErr.message : String(decodeErr);
+          sceneErrors.push(`פענוח שמע: ${msg}`);
+        }
+      } else {
+        const reason =
+          audioOutcome.reason instanceof Error
+            ? audioOutcome.reason.message
+            : String(audioOutcome.reason);
+        sceneErrors.push(`קריינות: ${reason}`);
       }
 
       const updatedScene: SceneItem = {
@@ -208,6 +231,7 @@ export default function App() {
         durationSec,
         word_pairs: wordPairs,
         audioStatus,
+        errorMessage: sceneErrors.length ? sceneErrors.join(' | ') : undefined,
       };
 
       setScenes((prev) =>
@@ -328,6 +352,10 @@ export default function App() {
       );
       if (allReady) {
         setActiveStep('editor');
+      } else {
+        setGenerationStage(
+          'חלק מהסצנות נתקלו בשגיאה בהפקה — בדקו את פירוט השגיאה בכל כרטיס ולחצו "נסה סצנה זו שוב".'
+        );
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'שגיאה בלתי צפויה בהפקה';

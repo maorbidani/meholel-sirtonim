@@ -51,16 +51,63 @@ export function detectSpeechBounds(buffer: AudioBuffer): { start: number; end: n
   return { start, end };
 }
 
+function countSyllables(word: string): number {
+  const clean = word.toLowerCase().replace(/[^a-z]/g, '');
+  if (!clean) return 1;
+  if (clean.length <= 3) return 1;
+  const matches = clean.replace(/(?:[^laeiouy]es|ed|[^laeiouy]e)$/, '').match(/[aeiouy]{1,2}/g);
+  return Math.max(1, matches ? matches.length : 1);
+}
+
 function getWordWeight(enWord: string): number {
   const trimmed = enWord.trim();
-  const letters = trimmed.replace(/[^a-zA-Z0-9]/g, '').length;
-  let weight = Math.max(1.5, letters * 0.85 + 1.1);
+  const words = trimmed.split(/\s+/).filter(Boolean);
+  const syllables = words.reduce((sum, w) => sum + countSyllables(w), 0);
+  let weight = Math.max(1.2, syllables * 1.15 + 0.5);
   if (/[.!?]$/.test(trimmed)) {
-    weight += 3.2;
+    weight += 2.2;
   } else if (/[,;:]$/.test(trimmed)) {
-    weight += 1.6;
+    weight += 1.1;
   }
   return weight;
+}
+
+function detectInternalPauses(
+  buffer: AudioBuffer,
+  speechStart: number,
+  speechEnd: number
+): Array<{ midSec: number; durSec: number }> {
+  const data = buffer.getChannelData(0);
+  const sr = buffer.sampleRate;
+  const winSamples = Math.max(1, Math.floor(sr * 0.02)); // 20ms frames
+  const startWin = Math.floor((speechStart * sr) / winSamples);
+  const endWin = Math.min(Math.floor(data.length / winSamples), Math.ceil((speechEnd * sr) / winSamples));
+  const pauses: Array<{ midSec: number; durSec: number }> = [];
+
+  let silentRun = 0;
+  let silentStartWin = 0;
+  for (let w = startWin; w < endWin; w++) {
+    let sumSq = 0;
+    const base = w * winSamples;
+    for (let j = 0; j < winSamples; j++) {
+      const v = data[base + j] || 0;
+      sumSq += v * v;
+    }
+    const rms = Math.sqrt(sumSq / winSamples);
+    if (rms < 0.012) {
+      if (silentRun === 0) silentStartWin = w;
+      silentRun++;
+    } else {
+      if (silentRun >= 6) {
+        // >= 120ms pause inside speech
+        const durSec = (silentRun * winSamples) / sr;
+        const midSec = ((silentStartWin + silentRun / 2) * winSamples) / sr;
+        pauses.push({ midSec, durSec });
+      }
+      silentRun = 0;
+    }
+  }
+  return pauses;
 }
 
 export function computeWordTimings(
@@ -72,6 +119,54 @@ export function computeWordTimings(
   const { start, end } = detectSpeechBounds(buffer);
   const activeSpan = Math.max(0.3, end - start);
 
+  // Split words into clauses at strong punctuation to align with real acoustic pauses
+  const clauseBreaks: number[] = [];
+  rawPairs.forEach((p, idx) => {
+    if (idx < rawPairs.length - 1 && /[.!?,;:]$/.test(p.en.trim())) {
+      clauseBreaks.push(idx);
+    }
+  });
+
+  const pauses = detectInternalPauses(buffer, start, end);
+
+  // If clause breaks and detected acoustic pauses match cleanly, distribute within each clause
+  if (clauseBreaks.length > 0 && clauseBreaks.length === pauses.length) {
+    const result: WordPair[] = [];
+    let wordStartIdx = 0;
+    let timeStart = start;
+
+    for (let c = 0; c <= clauseBreaks.length; c++) {
+      const wordEndIdx = c < clauseBreaks.length ? clauseBreaks[c] : rawPairs.length - 1;
+      const timeEnd = c < pauses.length ? pauses[c].midSec : end;
+      const slicePairs = rawPairs.slice(wordStartIdx, wordEndIdx + 1);
+      const weights = slicePairs.map((p) => getWordWeight(p.en));
+      const totalWeight = weights.reduce((a, b) => a + b, 0) || 1;
+      const span = Math.max(0.15, timeEnd - timeStart);
+
+      let cursor = timeStart;
+      slicePairs.forEach((pair, localIdx) => {
+        const globalIdx = wordStartIdx + localIdx;
+        const dur = (weights[localIdx] / totalWeight) * span;
+        const startOffset = cursor;
+        const endOffset =
+          globalIdx === rawPairs.length - 1 ? buffer.duration : cursor + dur;
+        cursor += dur;
+        result.push({
+          id: `s${sceneId}_w${globalIdx}`,
+          en: pair.en,
+          he: pair.he,
+          startOffset,
+          endOffset,
+        });
+      });
+
+      wordStartIdx = wordEndIdx + 1;
+      timeStart = timeEnd;
+    }
+    return result;
+  }
+
+  // Fallback: syllable-weighted distribution inside exact [speechStart, speechEnd]
   const weights = rawPairs.map((p) => getWordWeight(p.en));
   const totalWeight = weights.reduce((a, b) => a + b, 0) || 1;
 

@@ -8,12 +8,58 @@ export function getCanvasDimensions(aspectRatio: AspectRatio): { width: number; 
     : { width: 720, height: 1280 };
 }
 
+export function buildFallbackCanvas(
+  targetWidth: number,
+  targetHeight: number,
+  seed = 1
+): HTMLCanvasElement {
+  const offscreen = document.createElement('canvas');
+  offscreen.width = targetWidth;
+  offscreen.height = targetHeight;
+  const ctx = offscreen.getContext('2d');
+  if (ctx) {
+    const grad = ctx.createLinearGradient(0, 0, targetWidth * 0.25, targetHeight);
+    grad.addColorStop(0, '#0F172A');
+    grad.addColorStop(0.55, '#1E3A5F');
+    grad.addColorStop(1, '#050811');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, targetWidth, targetHeight);
+
+    const cx = targetWidth * (0.3 + ((seed * 19) % 40) / 100);
+    const cy = targetHeight * (0.28 + ((seed * 23) % 26) / 100);
+    const rad = ctx.createRadialGradient(cx, cy, 10, cx, cy, targetWidth * 0.55);
+    rad.addColorStop(0, 'rgba(16, 185, 129, 0.42)');
+    rad.addColorStop(1, 'rgba(16, 185, 129, 0)');
+    ctx.fillStyle = rad;
+    ctx.fillRect(0, 0, targetWidth, targetHeight);
+  }
+  return offscreen;
+}
+
+export function isValidSvgDataUrl(url: string): boolean {
+  if (!url.startsWith('data:image/svg+xml;base64,')) return true;
+  try {
+    const b64 = url.slice('data:image/svg+xml;base64,'.length);
+    const bin = atob(b64);
+    const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+    const xml = new TextDecoder('utf-8').decode(bytes);
+    const doc = new DOMParser().parseFromString(xml, 'image/svg+xml');
+    return !doc.querySelector('parsererror');
+  } catch {
+    return false;
+  }
+}
+
 export async function preloadSceneBitmap(
   visualUrl: string,
   targetWidth: number,
-  targetHeight: number
+  targetHeight: number,
+  seed = 1
 ): Promise<HTMLCanvasElement> {
-  return new Promise((resolve, reject) => {
+  if (!isValidSvgDataUrl(visualUrl)) {
+    return buildFallbackCanvas(targetWidth, targetHeight, seed);
+  }
+  return new Promise((resolve) => {
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => {
@@ -22,7 +68,7 @@ export async function preloadSceneBitmap(
       offscreen.height = targetHeight;
       const ctx = offscreen.getContext('2d');
       if (!ctx) {
-        reject(new Error('Could not initialize offscreen canvas'));
+        resolve(buildFallbackCanvas(targetWidth, targetHeight, seed));
         return;
       }
       const srcAspect = img.naturalWidth / Math.max(1, img.naturalHeight);
@@ -42,7 +88,7 @@ export async function preloadSceneBitmap(
       resolve(offscreen);
     };
     img.onerror = () => {
-      reject(new Error('Failed to load scene visual'));
+      resolve(buildFallbackCanvas(targetWidth, targetHeight, seed));
     };
     img.src = visualUrl;
   });
@@ -345,6 +391,24 @@ export function renderVideoFrame(
       drawKenBurnsImage(ctx, prevBitmap, width, height, 1, activeIdx - 1, fadeAlpha);
     }
   }
+
+  // Deterministic ambient floating motes / atmospheric depth motion
+  ctx.save();
+  for (let i = 0; i < 14; i++) {
+    const seed = (activeIdx + 1) * 31 + i * 17;
+    const baseX = ((seed * 73) % 100) / 100;
+    const baseY = ((seed * 41) % 78) / 100;
+    const speed = 0.025 + ((seed % 5) * 0.008);
+    const x = ((baseX + Math.sin(clampedTime * 0.6 + seed) * 0.035) * width + width) % width;
+    const y = ((baseY - (localTime * speed)) % 0.8 + 0.8) % 0.8 * height;
+    const r = 1.6 + (seed % 3) * 1.1;
+    const alpha = 0.14 + 0.14 * Math.sin(clampedTime * 1.5 + seed);
+    ctx.fillStyle = `rgba(255, 255, 255, ${alpha.toFixed(3)})`;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
 
   // Contrast scrim in the lower third for crisp subtitle legibility
   const scrim = ctx.createLinearGradient(0, height * 0.56, 0, height);

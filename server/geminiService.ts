@@ -76,6 +76,7 @@ function getAiClient(): GoogleGenAI {
   }
   return new GoogleGenAI({
     apiKey,
+    apiVersion: 'v1beta',
     httpOptions: {
       headers: {
         'User-Agent': 'aistudio-build',
@@ -84,7 +85,7 @@ function getAiClient(): GoogleGenAI {
   });
 }
 
-function isRetryableOverloadOrQuota(err: unknown): boolean {
+function isSameModelRetryable(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
   return (
     msg.includes('503') ||
@@ -92,20 +93,19 @@ function isRetryableOverloadOrQuota(err: unknown): boolean {
     msg.includes('high demand') ||
     msg.includes('429') ||
     msg.includes('RESOURCE_EXHAUSTED') ||
-    msg.includes('DEADLINE_EXCEEDED') ||
-    msg.includes('404') ||
-    msg.includes('NOT_FOUND')
+    msg.includes('DEADLINE_EXCEEDED')
   );
 }
 
 /**
  * Retries a model call up to 3 times with increasing backoff on 503/UNAVAILABLE/429.
- * If all attempts on the primary model fail, automatically cascades through fallback models.
+ * For 404/NOT_FOUND or unsupported model errors, immediately cascades to the next fallback model.
  */
 async function callWithRetryAndFallback<T>(
   models: string[],
   invoke: (model: string) => Promise<T>
 ): Promise<{ result: T; modelUsed: string; fallbackUsed: boolean }> {
+  const errorSummaries: string[] = [];
   let lastError: unknown;
 
   for (let mIdx = 0; mIdx < models.length; mIdx++) {
@@ -122,28 +122,31 @@ async function callWithRetryAndFallback<T>(
         lastError = err;
         const msg = err instanceof Error ? err.message : String(err);
         console.warn(
-          `[Gemini] model=${model} attempt=${attempt}/3 failed: ${msg.slice(0, 180)}`
+          `[Gemini] model=${model} attempt=${attempt}/3 failed: ${msg.slice(0, 200)}`
         );
 
-        const retryable = isRetryableOverloadOrQuota(err);
-        if (!retryable) {
-          // Non-transient error (e.g. invalid API key 403/400) -> stop immediately
-          if (msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED')) {
-            throw err;
-          }
-          // Otherwise break to next fallback model
+        if (msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED')) {
+          throw err;
+        }
+
+        if (!isSameModelRetryable(err)) {
+          errorSummaries.push(`${model}: ${msg.slice(0, 140)}`);
           break;
         }
 
-        // Wait with increasing delay before next retry (650ms, 1300ms)
         if (attempt < 3) {
-          const delayMs = 650 * Math.pow(2, attempt - 1);
+          const delayMs = 600 * Math.pow(2, attempt - 1);
           await new Promise((r) => setTimeout(r, delayMs));
+        } else {
+          errorSummaries.push(`${model} (after 3 retries): ${msg.slice(0, 140)}`);
         }
       }
     }
   }
 
+  if (errorSummaries.length > 0) {
+    throw new Error(errorSummaries.join(' || '));
+  }
   throw lastError;
 }
 
@@ -185,27 +188,53 @@ function sanitizeSvg(rawSvg: string, width: number, height: number): string {
   }
   svg = svg.slice(startIdx, endIdx + 6);
 
+  // Remove unsafe or non-XML content
+  svg = svg.replace(/<!--[\s\S]*?-->/g, '');
   svg = svg.replace(/<script[\s\S]*?<\/script>/gi, '');
   svg = svg.replace(/<foreignObject[\s\S]*?<\/foreignObject>/gi, '');
   svg = svg.replace(/\son[a-z]+\s*=\s*(['"])[\s\S]*?\1/gi, '');
   svg = svg.replace(/\son[a-z]+\s*=\s*[^\s>]+/gi, '');
   svg = svg.replace(/javascript:/gi, '');
   svg = svg.replace(/<image[^>]*>/gi, '');
-  svg = svg.replace(/https?:\/\/[^"'\s)]+/gi, '');
+  // Strip external URLs EXCEPT standard W3C SVG/XLink namespace URIs
+  svg = svg.replace(
+    /https?:\/\/(?!www\.w3\.org\/2000\/svg|www\.w3\.org\/1999\/xlink)[^"'\s)]+/gi,
+    ''
+  );
 
-  if (!svg.includes('xmlns=')) {
-    svg = svg.replace('<svg', '<svg xmlns="http://www.w3.org/2000/svg"');
+  // Escape any unescaped bare ampersands for strict XML SVG image loading
+  svg = svg.replace(
+    /&(?!amp;|lt;|gt;|quot;|apos;|#\d+;|#x[0-9a-fA-F]+;)/g,
+    '&amp;'
+  );
+
+  const openTagEnd = svg.indexOf('>');
+  if (openTagEnd === -1) {
+    throw new Error('Malformed <svg> opening tag');
   }
-  if (!svg.includes('viewBox=')) {
-    svg = svg.replace('<svg', `<svg viewBox="0 0 ${width} ${height}"`);
+  let openTag = svg.slice(0, openTagEnd + 1);
+  const rest = svg.slice(openTagEnd + 1);
+
+  if (/\bxmlns="[^"]*"/i.test(openTag)) {
+    openTag = openTag.replace(/\bxmlns="[^"]*"/i, 'xmlns="http://www.w3.org/2000/svg"');
+  } else {
+    openTag = openTag.replace('<svg', '<svg xmlns="http://www.w3.org/2000/svg"');
   }
-  svg = svg.replace(/width="[^"]*"/i, `width="${width}"`);
-  svg = svg.replace(/height="[^"]*"/i, `height="${height}"`);
-  if (!/width=/.test(svg.slice(0, 140))) {
-    svg = svg.replace('<svg', `<svg width="${width}" height="${height}"`);
+  if (!/\bviewBox=/.test(openTag)) {
+    openTag = openTag.replace('<svg', `<svg viewBox="0 0 ${width} ${height}"`);
+  }
+  if (/\bwidth=/.test(openTag)) {
+    openTag = openTag.replace(/\bwidth="[^"]*"/i, `width="${width}"`);
+  } else {
+    openTag = openTag.replace('<svg', `<svg width="${width}"`);
+  }
+  if (/\bheight=/.test(openTag)) {
+    openTag = openTag.replace(/\bheight="[^"]*"/i, `height="${height}"`);
+  } else {
+    openTag = openTag.replace('<svg', `<svg height="${height}"`);
   }
 
-  return svg;
+  return openTag + rest;
 }
 
 function buildFallbackSvg(
@@ -217,25 +246,71 @@ function buildFallbackSvg(
   const c1 = palette[0] || '#0F172A';
   const c2 = palette[1] || '#1E3A5F';
   const c3 = palette[2] || '#059669';
-  const cx = Math.round(width * (0.3 + ((seed * 17) % 40) / 100));
-  const cy = Math.round(height * (0.28 + ((seed * 23) % 30) / 100));
+  const cx = Math.round(width * (0.28 + ((seed * 19) % 44) / 100));
+  const cy = Math.round(height * (0.24 + ((seed * 23) % 28) / 100));
+  const sunR = Math.round(width * 0.14);
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">
     <defs>
-      <linearGradient id="bg${seed}" x1="0" y1="0" x2="1" y2="1">
+      <linearGradient id="bg${seed}" x1="0" y1="0" x2="0.2" y2="1">
         <stop offset="0%" stop-color="${c1}" />
         <stop offset="55%" stop-color="${c2}" />
-        <stop offset="100%" stop-color="#090D16" />
+        <stop offset="100%" stop-color="#070B14" />
       </linearGradient>
       <radialGradient id="glow${seed}" cx="50%" cy="45%" r="55%">
-        <stop offset="0%" stop-color="${c3}" stop-opacity="0.45" />
+        <stop offset="0%" stop-color="${c3}" stop-opacity="0.52" />
         <stop offset="100%" stop-color="${c3}" stop-opacity="0" />
       </radialGradient>
     </defs>
     <rect width="${width}" height="${height}" fill="url(#bg${seed})" />
-    <circle cx="${cx}" cy="${cy}" r="${Math.round(width * 0.48)}" fill="url(#glow${seed})" />
-    <path d="M0 ${Math.round(height * 0.68)} Q ${Math.round(width * 0.5)} ${Math.round(height * 0.54)} ${width} ${Math.round(height * 0.64)} L ${width} ${height} L 0 ${height} Z" fill="${c1}" opacity="0.65" />
-    <path d="M0 ${Math.round(height * 0.78)} Q ${Math.round(width * 0.42)} ${Math.round(height * 0.7)} ${width} ${Math.round(height * 0.8)} L ${width} ${height} L 0 ${height} Z" fill="#060911" opacity="0.85" />
+    <circle cx="${cx}" cy="${cy}" r="${Math.round(width * 0.5)}" fill="url(#glow${seed})" />
+    <circle cx="${cx}" cy="${cy}" r="${sunR}" fill="${c3}" opacity="0.28" />
+    <path d="M0 ${Math.round(height * 0.58)} Q ${Math.round(width * 0.35)} ${Math.round(height * 0.48)} ${width} ${Math.round(height * 0.56)} L ${width} ${height} L 0 ${height} Z" fill="${c2}" opacity="0.45" />
+    <path d="M0 ${Math.round(height * 0.68)} Q ${Math.round(width * 0.6)} ${Math.round(height * 0.56)} ${width} ${Math.round(height * 0.66)} L ${width} ${height} L 0 ${height} Z" fill="${c1}" opacity="0.72" />
+    <path d="M0 ${Math.round(height * 0.78)} Q ${Math.round(width * 0.42)} ${Math.round(height * 0.71)} ${width} ${Math.round(height * 0.81)} L ${width} ${height} L 0 ${height} Z" fill="#050811" opacity="0.9" />
   </svg>`;
+}
+
+/**
+ * Ensures raw L16 PCM (from Gemini 2.5 preview TTS) has a valid 44-byte WAV RIFF header.
+ */
+function ensureWavFormat(audioBuffer: Buffer, mimeType: string): { buffer: Buffer; mimeType: string } {
+  const isAlreadyWav =
+    audioBuffer.length >= 12 &&
+    audioBuffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    audioBuffer.subarray(8, 12).toString('ascii') === 'WAVE';
+
+  if (isAlreadyWav) {
+    return { buffer: audioBuffer, mimeType: 'audio/wav' };
+  }
+
+  // Extract sample rate if specified in e.g. "audio/L16;codec=pcm;rate=24000"
+  const rateMatch = /rate=(\d+)/i.exec(mimeType);
+  const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
+  const numChannels = 1;
+  const bitsPerSample = 16;
+  const byteRate = (sampleRate * numChannels * bitsPerSample) / 8;
+  const blockAlign = (numChannels * bitsPerSample) / 8;
+  const dataSize = audioBuffer.length;
+
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + dataSize, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16); // PCM chunk size
+  header.writeUInt16LE(1, 20); // PCM format
+  header.writeUInt16LE(numChannels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write('data', 36);
+  header.writeUInt32LE(dataSize, 40);
+
+  return {
+    buffer: Buffer.concat([header, audioBuffer]),
+    mimeType: 'audio/wav',
+  };
 }
 
 export async function generateScriptFromArticle(body: Record<string, unknown>) {
@@ -383,7 +458,7 @@ export async function generateSceneVisual(body: Record<string, unknown>) {
 
   const ai = getAiClient();
 
-  // Attempt 1: Try native image generation model (gemini-2.5-flash-image) with 3x retry
+  // Attempt 1: Native image generation (gemini-2.5-flash-image)
   try {
     const imagePromptText = `${imagePrompt}. Visual style: ${styleDesc}. Cohesive color palette: ${palette.join(', ')}. Leave the lower 20% slightly calmer/darker for crisp subtitle readability. No text, letters, or watermarks inside the image.`;
     const { result: imgRes, modelUsed } = await callWithRetryAndFallback(
@@ -411,28 +486,30 @@ export async function generateSceneVisual(body: Record<string, unknown>) {
     }
   } catch (imgErr) {
     console.warn(
-      `Raster image generation unavailable for scene ${sceneId}, falling back to art-directed SVG:`,
+      `Raster image generation unavailable for scene ${sceneId}, falling back to SVG:`,
       imgErr instanceof Error ? imgErr.message.slice(0, 160) : imgErr
     );
   }
 
-  // Fallback chain: art-directed multi-layered SVG across text models
-  const svgPrompt = `Create a rich, museum-grade, multi-layered SVG artwork illustration for Scene ${Number(sceneIndex ?? 0) + 1} of ${Number(totalScenes ?? 12)}.
+  // Fallback chain: rich, detailed art-directed multi-layered SVG across text models
+  const svgPrompt = `Create a richly detailed, vibrant, museum-grade multi-layered SVG editorial illustration for Scene ${Number(sceneIndex ?? 0) + 1} of ${Number(totalScenes ?? 12)}.
 
 Canvas dimensions: viewBox="0 0 ${width} ${height}" width="${width}" height="${height}".
 Visual Style: ${styleDesc}.
-Cohesive Color Palette to anchor the artwork: ${palette.join(', ')}.
-Scene Description: ${imagePrompt}
+Base Color Palette (supplement with warm highlights, glowing rim lights, and deep shadows): ${palette.join(', ')}.
+Scene Narrative to Illustrate Clearly: ${imagePrompt}
 
-ART DIRECTION & TECHNICAL REQUIREMENTS:
-1. Build genuine visual depth with at least 4 distinct layers:
-   - Layer 1: Atmospheric sky/background gradient (<linearGradient> / <radialGradient>).
-   - Layer 2: Far environment (horizon, skyline, mountains, or architecture).
-   - Layer 3: Midground environmental framing and atmospheric lighting.
-   - Layer 4: Detailed focal subject(s) in the upper 65% of the frame (keep bottom 25% calmer for subtitles).
-2. NO <text>, NO <tspan>, NO <image>, NO external URLs, NO <script>.
-3. Use unique IDs prefixed with "s${Number(sceneId || 1)}_".
-4. Return JSON with field "svg_markup".`;
+ART DIRECTION & VISUAL RICHNESS REQUIREMENTS:
+1. Make the focal subject immediately recognizable and visually striking in the upper-middle zone (y = 180 to ${Math.round(height * 0.68)}). Avoid empty blank backgrounds!
+2. Include at least 20 distinct SVG shapes/elements across 5 layers:
+   - Layer 1: Multi-stop atmospheric sky/backdrop (<linearGradient> + <radialGradient> sun/moon/light source glow).
+   - Layer 2: Distant silhouettes (mountains, city skyline, clouds, or rolling terrain).
+   - Layer 3: Midground architecture, trees, structures, or atmospheric light rays (<polygon> beams with low opacity).
+   - Layer 4: Detailed foreground focal objects/characters/machinery matching the exact scene description, with highlights, shadows, windows, or details.
+   - Layer 5: Subtle atmospheric accents (stars, drifting dust/wind lines, reflections) while keeping the bottom 24% dark/clean for subtitle readability.
+3. STRICT VALID XML: close every opened tag cleanly, no unescaped &, NO <text>, NO <tspan>, NO <image>, NO external URLs, NO <script>.
+4. Use unique IDs prefixed with "s${Number(sceneId || 1)}_".
+5. Return JSON with field "svg_markup".`;
 
   try {
     const { result: svgRes, modelUsed } = await callWithRetryAndFallback(
@@ -494,47 +571,68 @@ export async function generateSceneAudio(body: Record<string, unknown>) {
   const voiceConfig = VOICE_MAP[String(voiceStyle)] ?? VOICE_MAP.warm_female;
   const ai = getAiClient();
 
+  const ttsAttempts: Array<{ model: string; useSpeechConfig: boolean }> = [
+    { model: 'gemini-3.8-flash-lite-tts', useSpeechConfig: true },
+    { model: 'gemini-3.8-flash-tts', useSpeechConfig: true },
+    { model: 'gemini-2.5-flash-preview-tts', useSpeechConfig: true },
+    { model: 'gemini-3.8-flash-lite-tts', useSpeechConfig: false },
+    { model: 'gemini-2.5-flash-preview-tts', useSpeechConfig: false },
+  ];
+
+  const attemptKeys = ttsAttempts.map(
+    (a) => `${a.model}${a.useSpeechConfig ? '' : ' (basic)'}`
+  );
+
   const { result: response, modelUsed } = await callWithRetryAndFallback(
-    ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'],
-    (model) =>
-      ai.models.generateContent({
-        model,
+    attemptKeys,
+    (key) => {
+      const idx = attemptKeys.indexOf(key);
+      const spec = ttsAttempts[Math.max(0, idx)];
+      return ai.models.generateContent({
+        model: spec.model,
         contents: [
           {
             role: 'user',
             parts: [
               {
+                // Send ONLY the narration text so TTS never reads prompt instructions out loud
                 text: text.trim(),
-                speechMetadata: {
-                  style: voiceConfig.style,
-                },
               },
             ],
           },
         ],
         config: {
           responseModalities: ['AUDIO'],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: voiceConfig.voiceName },
-            },
-          },
+          ...(spec.useSpeechConfig
+            ? {
+                speechConfig: {
+                  voiceConfig: {
+                    prebuiltVoiceConfig: { voiceName: voiceConfig.voiceName },
+                  },
+                },
+              }
+            : {}),
         },
-      })
+      });
+    }
   );
 
   const parts = response.candidates?.[0]?.content?.parts ?? [];
   const audioPart = parts.find((p) => p.inlineData?.data);
-  const base64Audio = audioPart?.inlineData?.data;
-  const mimeType = audioPart?.inlineData?.mimeType || 'audio/wav';
+  const rawBase64 = audioPart?.inlineData?.data;
+  const rawMime = audioPart?.inlineData?.mimeType || 'audio/wav';
 
-  if (!base64Audio) {
+  if (!rawBase64) {
     throw new Error('מודל הקריינות לא החזיר אודיו עבור הסצנה.');
   }
 
+  // Ensure WAV header is present (gemini-2.5-flash-preview-tts returns raw L16 PCM)
+  const rawBytes = Buffer.from(rawBase64, 'base64');
+  const wav = ensureWavFormat(rawBytes, rawMime);
+
   return {
-    audioBase64: base64Audio,
-    mimeType,
+    audioBase64: wav.buffer.toString('base64'),
+    mimeType: wav.mimeType,
     modelUsed,
   };
 }

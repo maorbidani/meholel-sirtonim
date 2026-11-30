@@ -101,7 +101,7 @@ export const SceneEditorList: React.FC<SceneEditorListProps> = ({
                       src={scene.visualUrl}
                       alt={`תמונת סצנה ${idx + 1}`}
                       referrerPolicy="no-referrer"
-                      className="w-full h-full object-cover"
+                      className="w-full h-full object-cover object-top"
                     />
                   ) : (
                     <div className="w-full h-full flex items-center justify-center text-[10px] text-slate-400">

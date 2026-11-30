@@ -85,10 +85,15 @@ export const TopBar: React.FC<TopBarProps> = ({
               type="button"
               disabled={isExporting}
               onClick={onPrimaryAction}
-              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed"
+              className="inline-flex items-center gap-2 px-3.5 sm:px-5 py-2 sm:py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed"
             >
               <Download className="w-4 h-4 shrink-0" />
-              <span>{isExporting ? 'מייצא סרטון...' : 'הורד סרטון לוואטסאפ (MP4)'}</span>
+              <span className="sm:hidden">
+                {isExporting ? 'מייצא...' : 'הורד MP4'}
+              </span>
+              <span className="hidden sm:inline">
+                {isExporting ? 'מייצא סרטון...' : 'הורד סרטון לוואטסאפ (MP4)'}
+              </span>
             </button>
           ) : (
             <button

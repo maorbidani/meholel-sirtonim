@@ -159,7 +159,10 @@ export const GenerationProgress: React.FC<GenerationProgressProps> = ({
                         src={scene.visualUrl}
                         alt={`תצוגת סצנה ${idx + 1}`}
                         referrerPolicy="no-referrer"
-                        className="w-full h-full object-cover"
+                        onError={(e) => {
+                          (e.currentTarget as HTMLImageElement).style.display = 'none';
+                        }}
+                        className="w-full h-full object-cover object-top"
                       />
                     </div>
                   ) : (
@@ -169,14 +172,21 @@ export const GenerationProgress: React.FC<GenerationProgressProps> = ({
                   )}
 
                   {hasError && (
-                    <button
-                      type="button"
-                      onClick={() => onRetryScene(scene.scene_id)}
-                      className="inline-flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-md border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-semibold cursor-pointer"
-                    >
-                      <RefreshCw className="w-3.5 h-3.5" />
-                      <span>נסה סצנה זו שוב</span>
-                    </button>
+                    <div className="space-y-2">
+                      {scene.errorMessage && (
+                        <p className="text-[11px] text-red-700 bg-red-50 border border-red-200 rounded px-2 py-1 leading-snug break-words">
+                          {scene.errorMessage}
+                        </p>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => onRetryScene(scene.scene_id)}
+                        className="w-full inline-flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-md border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-semibold cursor-pointer"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>נסה סצנה זו שוב</span>
+                      </button>
+                    </div>
                   )}
 
                   {isSceneReady && scene.durationSec > 0 && (
