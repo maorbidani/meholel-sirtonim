@@ -1,0 +1,6 @@
+{
+  "name": "Article-to-WhatsApp Video Studio",
+  "description": "Transform Hebrew articles into vertical (9:16) or square (1:1) English-narrated videos with AI visuals and live word-by-word Hebrew subtitles.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
