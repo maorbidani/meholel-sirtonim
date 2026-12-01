@@ -85,8 +85,22 @@ function getAiClient(): GoogleGenAI {
   });
 }
 
+function isHardQuotaError(msg: string): boolean {
+  const lower = msg.toLowerCase();
+  return (
+    lower.includes('limit: 0') ||
+    lower.includes('quota exceeded') ||
+    lower.includes('billing') ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('permission_denied')
+  );
+}
+
 function isSameModelRetryable(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
+  if (isHardQuotaError(msg) || msg.includes('TIMEOUT')) {
+    return false;
+  }
   return (
     msg.includes('503') ||
     msg.includes('UNAVAILABLE') ||
@@ -97,22 +111,73 @@ function isSameModelRetryable(err: unknown): boolean {
   );
 }
 
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  if (!timeoutMs || timeoutMs <= 0) return promise;
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`TIMEOUT: ${label} exceeded ${timeoutMs}ms`));
+    }, timeoutMs);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+interface RetryFallbackOptions {
+  maxRetriesPerModel?: number;
+  primaryAttemptTimeoutMs?: number;
+  perAttemptTimeoutMs?: number;
+  maxTotalMs?: number;
+  baseBackoffMs?: number;
+}
+
 /**
- * Retries a model call up to 3 times with increasing backoff on 503/UNAVAILABLE/429.
- * For 404/NOT_FOUND or unsupported model errors, immediately cascades to the next fallback model.
+ * Retries a model call up to 3 times with increasing backoff on fast 503/UNAVAILABLE errors.
+ * Immediately cascades to the next fallback model on hard quota limits, 404/400, or slow timeouts
+ * so serverless platforms (e.g. Vercel) do not hit 504 Gateway Timeout.
  */
 async function callWithRetryAndFallback<T>(
   models: string[],
-  invoke: (model: string) => Promise<T>
+  invoke: (model: string) => Promise<T>,
+  options: RetryFallbackOptions = {}
 ): Promise<{ result: T; modelUsed: string; fallbackUsed: boolean }> {
+  const maxRetries = options.maxRetriesPerModel ?? 3;
+  const perAttemptTimeoutMs = options.perAttemptTimeoutMs ?? 8000;
+  const maxTotalMs = options.maxTotalMs ?? 24000;
+  const baseBackoffMs = options.baseBackoffMs ?? 300;
+
+  const startedAt = Date.now();
   const errorSummaries: string[] = [];
   let lastError: unknown;
 
   for (let mIdx = 0; mIdx < models.length; mIdx++) {
     const model = models[mIdx];
-    for (let attempt = 1; attempt <= 3; attempt++) {
+    const hasFallback = mIdx < models.length - 1;
+
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      const elapsedTotal = Date.now() - startedAt;
+      if (hasFallback && elapsedTotal > maxTotalMs * 0.72 && attempt > 1) {
+        errorSummaries.push(`${model}: skipped remaining retries to preserve fallback budget`);
+        break;
+      }
+
+      const attemptStarted = Date.now();
       try {
-        const result = await invoke(model);
+        const isPrimary = mIdx === 0 && hasFallback;
+        const remainingBudget = Math.max(4000, maxTotalMs - elapsedTotal);
+        const primaryCap = options.primaryAttemptTimeoutMs ?? 4500;
+        const attemptLimit = isPrimary
+          ? Math.min(primaryCap, Math.max(3000, remainingBudget - 4000))
+          : Math.min(perAttemptTimeoutMs, remainingBudget);
+
+        const result = await withTimeout(invoke(model), attemptLimit, model);
         return {
           result,
           modelUsed: model,
@@ -121,12 +186,19 @@ async function callWithRetryAndFallback<T>(
       } catch (err: unknown) {
         lastError = err;
         const msg = err instanceof Error ? err.message : String(err);
+        const attemptMs = Date.now() - attemptStarted;
         console.warn(
-          `[Gemini] model=${model} attempt=${attempt}/3 failed: ${msg.slice(0, 200)}`
+          `[Gemini] model=${model} attempt=${attempt}/${maxRetries} (${attemptMs}ms) failed: ${msg.slice(0, 200)}`
         );
 
         if (msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED')) {
           throw err;
+        }
+
+        // If a slow attempt took >3.5s and a fallback exists, cascade immediately instead of timing out Vercel
+        if (hasFallback && attemptMs > 3500) {
+          errorSummaries.push(`${model}: ${msg.slice(0, 120)}`);
+          break;
         }
 
         if (!isSameModelRetryable(err)) {
@@ -134,11 +206,11 @@ async function callWithRetryAndFallback<T>(
           break;
         }
 
-        if (attempt < 3) {
-          const delayMs = 600 * Math.pow(2, attempt - 1);
+        if (attempt < maxRetries) {
+          const delayMs = baseBackoffMs * Math.pow(2, attempt - 1);
           await new Promise((r) => setTimeout(r, delayMs));
         } else {
-          errorSummaries.push(`${model} (after 3 retries): ${msg.slice(0, 140)}`);
+          errorSummaries.push(`${model} (after ${maxRetries} retries): ${msg.slice(0, 140)}`);
         }
       }
     }
@@ -318,7 +390,7 @@ function ensureWavFormat(audioBuffer: Buffer, mimeType: string): { buffer: Buffe
 }
 
 export async function generateScriptFromArticle(body: Record<string, unknown>) {
-  const { article, aspectRatio, voiceStyle, visualStyle } = body;
+  const { article, aspectRatio, voiceStyle, visualStyle, fastMode } = body;
   if (typeof article !== 'string' || article.trim().length < 40) {
     const err = new Error(
       'אנא הזינו מאמר בעברית באורך של לפחות 40 תווים כדי ליצור תסריט איכותי.'
@@ -331,7 +403,7 @@ export async function generateScriptFromArticle(body: Record<string, unknown>) {
   const chosenVisual =
     VISUAL_STYLE_DESCRIPTIONS[String(visualStyle)] ??
     VISUAL_STYLE_DESCRIPTIONS.cinematic_realism;
-  const chosenVoice = String(voiceStyle || 'warm_female');
+  const chosenVoice = String(voiceStyle || 'dramatic_deep');
   const chosenRatio = aspectRatio === '1:1' ? '1:1' : '9:16';
 
   const ai = getAiClient();
@@ -345,20 +417,21 @@ export async function generateScriptFromArticle(body: Record<string, unknown>) {
 Your job is to transform a Hebrew article into an engaging, natural-sounding English video narration script optimized for WhatsApp sharing (under 3 minutes total audio).
 
 CRITICAL CONSTRAINTS:
-1. Total English word count across ALL scenes MUST be between 220 and 390 words (strictly capped at 400 words max so narration stays under 3 minutes). ${voiceGuidance}
-2. Break the narration into 10 to 16 sequential scenes (aim for 10-12 scenes for shorter articles, 12-15 for rich articles). Each scene should have 18 to 35 spoken English words.
+1. Total English word count across ALL scenes MUST be between 170 and 300 words (strictly capped at 350 words max so narration stays crisp and under 2.5 minutes). ${voiceGuidance}
+2. Break the narration into 8 to 12 sequential scenes (aim for 8-10 scenes for shorter articles, 10-12 for longer articles). Each scene should have 16 to 28 spoken English words.
 3. For each scene, craft a concrete, FIGURATIVE, LITERAL 'image_prompt' in English matching the chosen visual style (${chosenVisual}) and suited for ${chosenRatio} framing:
    - Depict the EXACT people, historical/biblical figures, animals, objects, and physical places mentioned or implied in that scene (for example: if the scene mentions Jacob sending angels/messengers to meet Esau, describe Jacob as a bearded traveler in ancient robes standing on a sunlit desert ridge sending luminous winged messengers toward a distant canyon where Esau and his riders wait; if it mentions letting go of heavy thoughts or fear, show a person walking down a mountain path opening their hands as dark storm clouds part into golden dawn light).
    - STRICTLY FORBIDDEN in 'image_prompt': abstract geometric shapes, floating cubes, hexagons, polyhedra, generic icons, glowing orbs alone, or conceptual diagrams. Every scene MUST show recognizable figurative subjects and real environments.
    - Maintain a cohesive color palette and mood across every scene. Do not ask for text or words inside the image.
 4. For each scene, provide 'word_pairs': an ordered array of { "en": string, "he": string } objects covering EVERY spoken word in 'english_narration' in exact English spoken order!
-   - Each item's 'en' should be 1 English word (or a tight 2-word functional phrase like "of the", "in a" only when Hebrew uses a single prefix/word).
-   - Each item's 'he' MUST be the natural contextual Hebrew translation of that word/phrase in context, so that reading the sequence of 'he' items in RTL order forms smooth, natural, idiomatic Hebrew subtitles! Include natural punctuation (like commas or periods) attached cleanly to the corresponding Hebrew word where appropriate.
-   - Never skip words from 'english_narration'.
+   - Keep 'word_pairs' compact (pair 1-2 short English function words together naturally like "in the", "of our", "to let go" when Hebrew uses one word/prefix) while covering 100% of 'english_narration' in exact order.
+   - Each item's 'he' MUST be the natural contextual Hebrew translation of that phrase in context, so reading the sequence of 'he' items in RTL order forms smooth, natural, idiomatic Hebrew subtitles! Include natural punctuation attached cleanly to the corresponding Hebrew word.
 5. Provide 'video_title_he': a crisp 3-7 word Hebrew title summarizing the video.
 6. Provide 'color_palette': an array of 3 cohesive hex color codes (e.g. ["#0F172A", "#1E3A5F", "#EAB308"]) unifying the scenes visually.`;
 
-  const textModels = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-2.5-flash'];
+  const textModels = fastMode
+    ? ['gemini-3.1-flash-lite', 'gemini-2.5-flash']
+    : ['gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-2.5-flash'];
 
   const { result: response, modelUsed, fallbackUsed } = await callWithRetryAndFallback(
     textModels,
@@ -371,7 +444,7 @@ CRITICAL CONSTRAINTS:
         config: {
           systemInstruction,
           ...(supportsThinkingLevel
-            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
             : {}),
           responseMimeType: 'application/json',
           responseSchema: {
@@ -414,6 +487,12 @@ CRITICAL CONSTRAINTS:
           },
         },
       });
+    },
+    {
+      maxRetriesPerModel: fastMode ? 2 : 3,
+      primaryAttemptTimeoutMs: fastMode ? 8500 : 4500,
+      perAttemptTimeoutMs: 14000,
+      maxTotalMs: 25000,
     }
   );
 
@@ -449,6 +528,8 @@ export async function generateSceneVisual(body: Record<string, unknown>) {
     colorPalette,
     sceneIndex,
     totalScenes,
+    skipRaster,
+    fastMode,
   } = body;
 
   if (typeof imagePrompt !== 'string' || !imagePrompt.trim()) {
@@ -469,66 +550,72 @@ export async function generateSceneVisual(body: Record<string, unknown>) {
       : ['#0F172A', '#1E3A5F', '#059669'];
 
   const ai = getAiClient();
+  let rasterUnavailable = Boolean(skipRaster || fastMode);
 
   // Attempt 1: Native image generation (gemini-2.5-flash-image)
-  try {
-    const imagePromptText = `Figurative, literal narrative scene depicting real recognizable characters and setting: ${imagePrompt}. Visual style: ${styleDesc}. Cohesive color palette: ${palette.join(', ')}. Never use abstract geometric shapes, hexagons, or floating cubes. Leave the lower 20% slightly calmer/darker for crisp subtitle readability. No text, letters, or watermarks inside the image.`;
-    const { result: imgRes, modelUsed } = await callWithRetryAndFallback(
-      ['gemini-2.5-flash-image'],
-      (model) =>
-        ai.models.generateContent({
-          model,
-          contents: { parts: [{ text: imagePromptText }] },
-          config: {
-            imageConfig: {
-              aspectRatio: chosenRatio,
+  if (!rasterUnavailable) {
+    try {
+      const imagePromptText = `Figurative, literal narrative scene depicting real recognizable characters and setting: ${imagePrompt}. Visual style: ${styleDesc}. Cohesive color palette: ${palette.join(', ')}. Never use abstract geometric shapes, hexagons, or floating cubes. Leave the lower 20% slightly calmer/darker for crisp subtitle readability. No text, letters, or watermarks inside the image.`;
+      const { result: imgRes, modelUsed } = await callWithRetryAndFallback(
+        ['gemini-2.5-flash-image'],
+        (model) =>
+          ai.models.generateContent({
+            model,
+            contents: { parts: [{ text: imagePromptText }] },
+            config: {
+              imageConfig: {
+                aspectRatio: chosenRatio,
+              },
             },
-          },
-        })
-    );
+          }),
+        {
+          maxRetriesPerModel: 1,
+          perAttemptTimeoutMs: 5000,
+          maxTotalMs: 5500,
+        }
+      );
 
-    for (const part of imgRes.candidates?.[0]?.content?.parts ?? []) {
-      if (part.inlineData?.data) {
-        const mime = part.inlineData.mimeType ?? 'image/png';
-        return {
-          visualUrl: `data:${mime};base64,${part.inlineData.data}`,
-          modelUsed,
-        };
+      for (const part of imgRes.candidates?.[0]?.content?.parts ?? []) {
+        if (part.inlineData?.data) {
+          const mime = part.inlineData.mimeType ?? 'image/png';
+          return {
+            visualUrl: `data:${mime};base64,${part.inlineData.data}`,
+            modelUsed,
+            rasterUnavailable: false,
+          };
+        }
       }
+    } catch (imgErr) {
+      rasterUnavailable = true;
+      console.warn(
+        `Raster image generation unavailable for scene ${sceneId}, falling back to SVG:`,
+        imgErr instanceof Error ? imgErr.message.slice(0, 160) : imgErr
+      );
     }
-  } catch (imgErr) {
-    console.warn(
-      `Raster image generation unavailable for scene ${sceneId}, falling back to SVG:`,
-      imgErr instanceof Error ? imgErr.message.slice(0, 160) : imgErr
-    );
   }
 
   // Fallback chain: rich, detailed figurative multi-layered SVG across text models
-  const svgPrompt = `Create a richly detailed, figurative narrative SVG editorial illustration for Scene ${Number(sceneIndex ?? 0) + 1} of ${Number(totalScenes ?? 12)}.
+  const svgPrompt = `Create a vivid, figurative narrative SVG editorial illustration for Scene ${Number(sceneIndex ?? 0) + 1} of ${Number(totalScenes ?? 12)}.
 
-Canvas dimensions: viewBox="0 0 ${width} ${height}" width="${width}" height="${height}".
-Visual Style: ${styleDesc}.
-Base Color Palette (supplement with warm highlights, golden rim lights, skin/cloth tones, and deep atmospheric shadows): ${palette.join(', ')}.
-Scene Narrative to Illustrate LITERALLY AND FIGURATIVELY: ${imagePrompt}
+Canvas: viewBox="0 0 ${width} ${height}" width="${width}" height="${height}".
+Style: ${styleDesc}.
+Palette (add warm highlights, skin/cloth tones, golden rim light, deep shadows): ${palette.join(', ')}.
+Scene to Illustrate FIGURATIVELY: ${imagePrompt}
 
-CRITICAL SUBJECT & ART DIRECTION RULES:
-1. FIGURATIVE CHARACTERS & REAL SETTING ONLY: You MUST draw recognizable human characters, historical/biblical figures, winged messengers, travelers, animals, trees, buildings, or landscapes directly depicting "${imagePrompt}".
-   - FORBIDDEN: NO abstract geometric shapes, NO floating hexagons, NO cubes, NO polyhedra, NO diamonds, NO abstract corporate symbols or charts!
-   - If the scene depicts a character (e.g., Jacob, Esau, a person overcoming fear, travelers, angels), draw clear organic <path> silhouettes and layered clothing/cloaks/heads/arms/staffs/wings/postures with expressive rim-light highlights so any viewer immediately recognizes who and what is happening!
-2. Frame the main characters and action clearly in the upper-middle zone (y = 160 to ${Math.round(height * 0.72)}). Keep the bottom 24% dark/calm for subtitle legibility.
-3. Include 25 to 45 distinct SVG shapes/elements across 5 rich layers:
-   - Layer 1: Atmospheric sky/backdrop (<linearGradient> + glowing sun/moon/dawn <radialGradient>).
-   - Layer 2: Distant mountains, desert dunes, valleys, city skyline, or clouds.
-   - Layer 3: Midground trees, tents, stone paths, architecture, or dramatic light rays (<polygon> sunbeams with low opacity).
-   - Layer 4: Detailed foreground characters/people/animals/props from the narrative with layered robes, heads, hair/beards, staffs, lanterns, wings, or expressive gestures and rim lighting.
-   - Layer 5: Subtle atmospheric accents (stars, dust motes, birds/butterflies, wind lines, water reflections).
-4. STRICT VALID XML: close every opened tag cleanly, no unescaped &, NO <text>, NO <tspan>, NO <image>, NO external URLs, NO <script>.
-5. Use unique IDs prefixed with "s${Number(sceneId || 1)}_".
-6. Return JSON with field "svg_markup".`;
+RULES:
+1. FIGURATIVE CHARACTERS & SETTING ONLY: Draw recognizable people, travelers, historical/biblical figures, angels, animals, trees, buildings, or landscapes directly depicting "${imagePrompt}". NO abstract hexagons, cubes, diamonds, or generic geometric shapes!
+2. Frame the focal characters clearly in the upper-middle zone (y = 160 to ${Math.round(height * 0.72)}). Keep the bottom 24% dark/calm for subtitles.
+3. Build 14 to 22 clean, bold SVG elements (<linearGradient>, <radialGradient>, <path>, <polygon>, <circle>, <ellipse>) across 5 layers: sky/sun glow, distant horizon/mountains, midground environment/light rays, detailed foreground characters/props (heads, cloaks, robes, arms, staffs/wings), and subtle stars/motes. Keep <path> coordinates concise (integer values).
+4. VALID XML: close every tag, no unescaped &, NO <text>, <tspan>, <image>, external URLs, or <script>. Prefix IDs with "s${Number(sceneId || 1)}_".
+5. Return JSON with field "svg_markup".`;
 
   try {
+    const svgModels = fastMode
+      ? ['gemini-3.1-flash-lite', 'gemini-2.5-flash']
+      : ['gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-2.5-flash'];
+
     const { result: svgRes, modelUsed } = await callWithRetryAndFallback(
-      ['gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-2.5-flash'],
+      svgModels,
       (model) => {
         const supportsThinkingLevel =
           model.startsWith('gemini-4') || model.startsWith('gemini-3');
@@ -537,7 +624,7 @@ CRITICAL SUBJECT & ART DIRECTION RULES:
           contents: svgPrompt,
           config: {
             ...(supportsThinkingLevel
-              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
               : {}),
             responseMimeType: 'application/json',
             responseSchema: {
@@ -549,6 +636,12 @@ CRITICAL SUBJECT & ART DIRECTION RULES:
             },
           },
         });
+      },
+      {
+        maxRetriesPerModel: fastMode ? 2 : 3,
+        primaryAttemptTimeoutMs: fastMode ? 8000 : 4500,
+        perAttemptTimeoutMs: 11000,
+        maxTotalMs: 22000,
       }
     );
 
@@ -564,35 +657,45 @@ CRITICAL SUBJECT & ART DIRECTION RULES:
     return {
       visualUrl: `data:image/svg+xml;base64,${Buffer.from(cleanSvg, 'utf8').toString('base64')}`,
       modelUsed: `${modelUsed} (SVG)`,
+      rasterUnavailable,
     };
   } catch (innerErr) {
-    console.warn(`Scene ${sceneId} SVG generation fell back to procedural:`, innerErr);
+    const errMsg = innerErr instanceof Error ? innerErr.message : String(innerErr);
+    console.warn(`Scene ${sceneId} SVG generation fell back to procedural:`, errMsg);
     const fallbackSvg = buildFallbackSvg(width, height, palette, Number(sceneId || 1));
     return {
       visualUrl: `data:image/svg+xml;base64,${Buffer.from(fallbackSvg, 'utf8').toString('base64')}`,
       modelUsed: 'procedural-fallback-svg',
+      rasterUnavailable,
+      fallbackReason: errMsg.slice(0, 200),
     };
   }
 }
 
 export async function generateSceneAudio(body: Record<string, unknown>) {
-  const { text, voiceStyle } = body;
+  const { text, voiceStyle, fastMode } = body;
   if (typeof text !== 'string' || !text.trim()) {
     const err = new Error('Missing narration text') as Error & { statusCode?: number };
     err.statusCode = 400;
     throw err;
   }
 
-  const voiceConfig = VOICE_MAP[String(voiceStyle)] ?? VOICE_MAP.warm_female;
+  const voiceConfig = VOICE_MAP[String(voiceStyle)] ?? VOICE_MAP.dramatic_deep;
   const ai = getAiClient();
 
-  const ttsAttempts: Array<{ model: string; useSpeechConfig: boolean }> = [
-    { model: 'gemini-3.8-flash-lite-tts', useSpeechConfig: true },
-    { model: 'gemini-3.8-flash-tts', useSpeechConfig: true },
-    { model: 'gemini-2.5-flash-preview-tts', useSpeechConfig: true },
-    { model: 'gemini-3.8-flash-lite-tts', useSpeechConfig: false },
-    { model: 'gemini-2.5-flash-preview-tts', useSpeechConfig: false },
-  ];
+  const ttsAttempts: Array<{ model: string; useSpeechConfig: boolean }> = fastMode
+    ? [
+        { model: 'gemini-2.5-flash-preview-tts', useSpeechConfig: true },
+        { model: 'gemini-3.8-flash-lite-tts', useSpeechConfig: true },
+        { model: 'gemini-2.5-flash-preview-tts', useSpeechConfig: false },
+      ]
+    : [
+        { model: 'gemini-3.8-flash-lite-tts', useSpeechConfig: true },
+        { model: 'gemini-3.8-flash-tts', useSpeechConfig: true },
+        { model: 'gemini-2.5-flash-preview-tts', useSpeechConfig: true },
+        { model: 'gemini-3.8-flash-lite-tts', useSpeechConfig: false },
+        { model: 'gemini-2.5-flash-preview-tts', useSpeechConfig: false },
+      ];
 
   const attemptKeys = ttsAttempts.map(
     (a) => `${a.model}${a.useSpeechConfig ? '' : ' (basic)'}`
@@ -629,6 +732,12 @@ export async function generateSceneAudio(body: Record<string, unknown>) {
             : {}),
         },
       });
+    },
+    {
+      maxRetriesPerModel: fastMode ? 2 : 3,
+      primaryAttemptTimeoutMs: fastMode ? 8000 : 5000,
+      perAttemptTimeoutMs: 12000,
+      maxTotalMs: 24000,
     }
   );
 

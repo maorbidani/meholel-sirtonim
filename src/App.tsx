@@ -29,6 +29,18 @@ import { GenerationProgress } from './components/GenerationProgress';
 import { VideoPreviewPlayer } from './components/VideoPreviewPlayer';
 import { SceneEditorList } from './components/SceneEditorList';
 
+class ApiHttpError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function isGatewayTimeoutStatus(status: number): boolean {
+  return status === 504 || status === 502 || status === 503 || status === 408;
+}
+
 async function postJson<T>(url: string, body: unknown): Promise<T> {
   const res = await fetch(url, {
     method: 'POST',
@@ -40,15 +52,35 @@ async function postJson<T>(url: string, body: unknown): Promise<T> {
   try {
     parsed = rawText ? JSON.parse(rawText) : {};
   } catch {
-    throw new Error(
-      `שגיאת תקשורת מול השרת (${res.status}): התקבלה תשובה לא תקינה מהשרת. אנא נסו שוב בעוד מספר שניות.`
+    throw new ApiHttpError(
+      `שגיאת תקשורת מול השרת (${res.status}): השרת התעכב בעיבוד הבקשה. אנא נסו שוב בעוד מספר שניות.`,
+      res.status
     );
   }
   const obj = parsed as { error?: string } & T;
   if (!res.ok) {
-    throw new Error(obj?.error || `שגיאת שרת (${res.status})`);
+    throw new ApiHttpError(obj?.error || `שגיאת שרת (${res.status})`, res.status);
   }
   return obj;
+}
+
+async function postJsonWithGatewayRetry<T>(
+  url: string,
+  body: Record<string, unknown>,
+  onFastFallback?: () => void
+): Promise<T> {
+  try {
+    return await postJson<T>(url, body);
+  } catch (err) {
+    const isTransientGateway =
+      err instanceof ApiHttpError && isGatewayTimeoutStatus(err.status);
+    if (!isTransientGateway) {
+      throw err;
+    }
+    onFastFallback?.();
+    await new Promise((r) => setTimeout(r, 350));
+    return await postJson<T>(url, { ...body, fastMode: true });
+  }
 }
 
 export default function App() {
@@ -88,6 +120,7 @@ export default function App() {
   const playStartWallRef = useRef<number>(0);
   const playStartOffsetRef = useRef<number>(0);
   const rafRef = useRef<number | null>(null);
+  const skipRasterRef = useRef<boolean>(false);
 
   // Export state
   const [isExporting, setIsExporting] = useState(false);
@@ -140,7 +173,11 @@ export default function App() {
       );
 
       const [visualOutcome, audioOutcome] = await Promise.allSettled([
-        postJson<{ visualUrl: string; modelUsed?: string }>('/api/scene-visual', {
+        postJsonWithGatewayRetry<{
+          visualUrl: string;
+          modelUsed?: string;
+          rasterUnavailable?: boolean;
+        }>('/api/scene-visual', {
           sceneId: scene.scene_id,
           imagePrompt: scene.image_prompt,
           visualStyle: chosenVisual,
@@ -148,8 +185,9 @@ export default function App() {
           colorPalette: palette,
           sceneIndex: index,
           totalScenes: total,
+          skipRaster: skipRasterRef.current,
         }),
-        postJson<{ audioBase64: string; mimeType: string; modelUsed?: string }>(
+        postJsonWithGatewayRetry<{ audioBase64: string; mimeType: string; modelUsed?: string }>(
           '/api/scene-audio',
           {
             text: scene.english_narration,
@@ -164,6 +202,9 @@ export default function App() {
       const sceneErrors: string[] = [];
 
       if (visualOutcome.status === 'fulfilled') {
+        if (visualOutcome.value.rasterUnavailable) {
+          skipRasterRef.current = true;
+        }
         let candidateUrl = visualOutcome.value.visualUrl;
         visualModelUsed = visualOutcome.value.modelUsed;
         if (!isValidSvgDataUrl(candidateUrl)) {
@@ -261,6 +302,7 @@ export default function App() {
   const handleStartGeneration = async () => {
     if (article.trim().length < 40) return;
     stopPlayback();
+    skipRasterRef.current = false;
     setErrorMessage(null);
     setExportSuccessNotice(null);
     setScriptModelUsed('');
@@ -274,12 +316,20 @@ export default function App() {
     setGenerationStage('שלב 1 מתוך 2: מעבד את המאמר לתסריט אנגלי ומיישר כתוביות בעברית...');
 
     try {
-      const scriptData = await postJson<GeneratedScriptResponse>('/api/script', {
-        article,
-        aspectRatio,
-        voiceStyle,
-        visualStyle,
-      });
+      const scriptData = await postJsonWithGatewayRetry<GeneratedScriptResponse>(
+        '/api/script',
+        {
+          article,
+          aspectRatio,
+          voiceStyle,
+          visualStyle,
+        },
+        () => {
+          setGenerationStage(
+            'שרת הענן התעכב (504) — עובר למסלול מהיר וממשיך ביצירת התסריט...'
+          );
+        }
+      );
 
       setVideoTitleHe(scriptData.video_title_he);
       setColorPalette(scriptData.color_palette);
@@ -316,7 +366,7 @@ export default function App() {
 
       const results: SceneItem[] = [...initialScenes];
       let completed = 0;
-      const batchSize = 3;
+      const batchSize = 2;
 
       for (let i = 0; i < initialScenes.length; i += batchSize) {
         const batch = initialScenes.slice(i, i + batchSize);
@@ -388,18 +438,20 @@ export default function App() {
     const scene = scenes[idx];
     setRegeneratingVisualIds((prev) => new Set(prev).add(sceneId));
     try {
-      const data = await postJson<{ visualUrl: string; modelUsed?: string }>(
-        '/api/scene-visual',
-        {
-          sceneId: scene.scene_id,
-          imagePrompt: scene.image_prompt,
-          visualStyle,
-          aspectRatio,
-          colorPalette,
-          sceneIndex: idx,
-          totalScenes: scenes.length,
-        }
-      );
+      const data = await postJsonWithGatewayRetry<{
+        visualUrl: string;
+        modelUsed?: string;
+        rasterUnavailable?: boolean;
+      }>('/api/scene-visual', {
+        sceneId: scene.scene_id,
+        imagePrompt: scene.image_prompt,
+        visualStyle,
+        aspectRatio,
+        colorPalette,
+        sceneIndex: idx,
+        totalScenes: scenes.length,
+        skipRaster: skipRasterRef.current,
+      });
 
       const { width, height } = getCanvasDimensions(aspectRatio);
       const bmp = await preloadSceneBitmap(data.visualUrl, width, height);
