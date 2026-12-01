@@ -12,6 +12,14 @@ export type VisualStyle =
   | 'warm_watercolor'
   | 'modern_3d';
 
+export type MusicStyle =
+  | 'auto'
+  | 'cinematic_drama'
+  | 'warm_inspiration'
+  | 'calm_documentary'
+  | 'energetic_pulse'
+  | 'none';
+
 export interface WordPair {
   id: string;
   en: string;

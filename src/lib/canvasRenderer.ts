@@ -1,6 +1,18 @@
 import type { AspectRatio, SceneItem, WordPair } from '../types';
 
-export type BitmapCache = Map<string, HTMLCanvasElement>;
+export interface SceneVisualLayers {
+  bg: HTMLCanvasElement;
+  mid: HTMLCanvasElement;
+  subject: HTMLCanvasElement;
+  fx: HTMLCanvasElement;
+}
+
+export interface SceneVisualBitmap {
+  composite: HTMLCanvasElement;
+  layers?: SceneVisualLayers;
+}
+
+export type BitmapCache = Map<string, SceneVisualBitmap>;
 
 export function getCanvasDimensions(aspectRatio: AspectRatio): { width: number; height: number } {
   return aspectRatio === '1:1'
@@ -50,15 +62,24 @@ export function isValidSvgDataUrl(url: string): boolean {
   }
 }
 
-export async function preloadSceneBitmap(
-  visualUrl: string,
+function decodeSvgMarkup(svgDataUrl: string): string | null {
+  try {
+    const b64 = svgDataUrl.slice('data:image/svg+xml;base64,'.length);
+    const bin = atob(b64);
+    const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+    return new TextDecoder('utf-8').decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+function rasterizeImageToCanvas(
+  srcUrl: string,
   targetWidth: number,
   targetHeight: number,
-  seed = 1
+  seed: number,
+  transparentFallback = false
 ): Promise<HTMLCanvasElement> {
-  if (!isValidSvgDataUrl(visualUrl)) {
-    return buildFallbackCanvas(targetWidth, targetHeight, seed);
-  }
   return new Promise((resolve) => {
     const img = new Image();
     img.crossOrigin = 'anonymous';
@@ -68,30 +89,191 @@ export async function preloadSceneBitmap(
       offscreen.height = targetHeight;
       const ctx = offscreen.getContext('2d');
       if (!ctx) {
-        resolve(buildFallbackCanvas(targetWidth, targetHeight, seed));
+        resolve(
+          transparentFallback
+            ? offscreen
+            : buildFallbackCanvas(targetWidth, targetHeight, seed)
+        );
         return;
       }
-      const srcAspect = img.naturalWidth / Math.max(1, img.naturalHeight);
+      const natW = Math.max(1, img.naturalWidth || targetWidth);
+      const natH = Math.max(1, img.naturalHeight || targetHeight);
+      const srcAspect = natW / natH;
       const dstAspect = targetWidth / targetHeight;
       let sx = 0;
       let sy = 0;
-      let sw = img.naturalWidth;
-      let sh = img.naturalHeight;
+      let sw = natW;
+      let sh = natH;
       if (srcAspect > dstAspect) {
-        sw = img.naturalHeight * dstAspect;
-        sx = (img.naturalWidth - sw) / 2;
+        sw = natH * dstAspect;
+        sx = (natW - sw) / 2;
       } else if (srcAspect < dstAspect) {
-        sh = img.naturalWidth / dstAspect;
-        sy = (img.naturalHeight - sh) / 2;
+        sh = natW / dstAspect;
+        sy = (natH - sh) / 2;
       }
       ctx.drawImage(img, sx, sy, sw, sh, 0, 0, targetWidth, targetHeight);
       resolve(offscreen);
     };
     img.onerror = () => {
-      resolve(buildFallbackCanvas(targetWidth, targetHeight, seed));
+      if (transparentFallback) {
+        const empty = document.createElement('canvas');
+        empty.width = targetWidth;
+        empty.height = targetHeight;
+        resolve(empty);
+      } else {
+        resolve(buildFallbackCanvas(targetWidth, targetHeight, seed));
+      }
     };
-    img.src = visualUrl;
+    img.src = srcUrl;
   });
+}
+
+function buildLayerSvgDataUrl(
+  rootAttrs: { viewBox: string; width: string; height: string },
+  defsSerialized: string,
+  elementsSerialized: string
+): string {
+  const svgStr = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${rootAttrs.viewBox}" width="${rootAttrs.width}" height="${rootAttrs.height}">${defsSerialized}${elementsSerialized}</svg>`;
+  const bytes = new TextEncoder().encode(svgStr);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return `data:image/svg+xml;base64,${btoa(bin)}`;
+}
+
+async function splitSvgIntoAnimatedLayers(
+  svgUrl: string,
+  targetWidth: number,
+  targetHeight: number,
+  seed: number
+): Promise<SceneVisualLayers | undefined> {
+  const xml = decodeSvgMarkup(svgUrl);
+  if (!xml) return undefined;
+
+  const doc = new DOMParser().parseFromString(xml, 'image/svg+xml');
+  if (doc.querySelector('parsererror')) return undefined;
+  const svgEl = doc.documentElement;
+  if (!svgEl || svgEl.tagName.toLowerCase() !== 'svg') return undefined;
+
+  const serializer = new XMLSerializer();
+  const rootAttrs = {
+    viewBox: svgEl.getAttribute('viewBox') || `0 0 ${targetWidth} ${targetHeight}`,
+    width: svgEl.getAttribute('width') || String(targetWidth),
+    height: svgEl.getAttribute('height') || String(targetHeight),
+  };
+
+  const defsNodes: string[] = [];
+  const bgNodes: string[] = [];
+  const midNodes: string[] = [];
+  const subjectNodes: string[] = [];
+  const fxNodes: string[] = [];
+  const unbucketedNodes: Element[] = [];
+
+  for (const child of Array.from(svgEl.children)) {
+    const tag = child.tagName.toLowerCase();
+    if (tag === 'defs' || tag === 'style') {
+      defsNodes.push(serializer.serializeToString(child));
+      continue;
+    }
+    const id = (child.getAttribute('id') || '').toLowerCase();
+    if (tag === 'g' && id.endsWith('_bg')) {
+      bgNodes.push(serializer.serializeToString(child));
+    } else if (tag === 'g' && id.endsWith('_mid')) {
+      midNodes.push(serializer.serializeToString(child));
+    } else if (tag === 'g' && id.endsWith('_subject')) {
+      subjectNodes.push(serializer.serializeToString(child));
+    } else if (tag === 'g' && id.endsWith('_fx')) {
+      fxNodes.push(serializer.serializeToString(child));
+    } else {
+      unbucketedNodes.push(child);
+    }
+  }
+
+  // If SVG wasn't explicitly grouped into 4 semantic <g> layers, automatically bucket children by depth order
+  if (
+    bgNodes.length === 0 &&
+    midNodes.length === 0 &&
+    subjectNodes.length === 0 &&
+    unbucketedNodes.length >= 4
+  ) {
+    const n = unbucketedNodes.length;
+    const c1 = Math.max(1, Math.floor(n * 0.28));
+    const c2 = Math.max(c1 + 1, Math.floor(n * 0.54));
+    const c3 = Math.max(c2 + 1, Math.floor(n * 0.84));
+    unbucketedNodes.forEach((el, idx) => {
+      const s = serializer.serializeToString(el);
+      if (idx < c1) bgNodes.push(s);
+      else if (idx < c2) midNodes.push(s);
+      else if (idx < c3) subjectNodes.push(s);
+      else fxNodes.push(s);
+    });
+  } else if (unbucketedNodes.length > 0) {
+    unbucketedNodes.forEach((el) => midNodes.push(serializer.serializeToString(el)));
+  }
+
+  if (bgNodes.length + midNodes.length + subjectNodes.length === 0) {
+    return undefined;
+  }
+
+  const defsStr = defsNodes.join('');
+  const [bg, mid, subject, fx] = await Promise.all([
+    rasterizeImageToCanvas(
+      buildLayerSvgDataUrl(rootAttrs, defsStr, bgNodes.join('')),
+      targetWidth,
+      targetHeight,
+      seed,
+      true
+    ),
+    rasterizeImageToCanvas(
+      buildLayerSvgDataUrl(rootAttrs, defsStr, midNodes.join('')),
+      targetWidth,
+      targetHeight,
+      seed,
+      true
+    ),
+    rasterizeImageToCanvas(
+      buildLayerSvgDataUrl(rootAttrs, defsStr, subjectNodes.join('')),
+      targetWidth,
+      targetHeight,
+      seed,
+      true
+    ),
+    rasterizeImageToCanvas(
+      buildLayerSvgDataUrl(rootAttrs, defsStr, fxNodes.join('')),
+      targetWidth,
+      targetHeight,
+      seed,
+      true
+    ),
+  ]);
+
+  return { bg, mid, subject, fx };
+}
+
+export async function preloadSceneBitmap(
+  visualUrl: string,
+  targetWidth: number,
+  targetHeight: number,
+  seed = 1
+): Promise<SceneVisualBitmap> {
+  if (!isValidSvgDataUrl(visualUrl)) {
+    return { composite: buildFallbackCanvas(targetWidth, targetHeight, seed) };
+  }
+
+  const compositePromise = rasterizeImageToCanvas(
+    visualUrl,
+    targetWidth,
+    targetHeight,
+    seed,
+    false
+  );
+  const layersPromise = visualUrl.startsWith('data:image/svg+xml;base64,')
+    ? splitSvgIntoAnimatedLayers(visualUrl, targetWidth, targetHeight, seed)
+    : Promise.resolve(undefined);
+
+  const [composite, layers] = await Promise.all([compositePromise, layersPromise]);
+  return { composite, layers };
 }
 
 function easeInOutSine(t: number): number {
@@ -99,49 +281,229 @@ function easeInOutSine(t: number): number {
   return 0.5 - 0.5 * Math.cos(Math.PI * clamped);
 }
 
-function drawKenBurnsImage(
+function easeOutCubic(t: number): number {
+  const clamped = Math.max(0, Math.min(1, t));
+  return 1 - Math.pow(1 - clamped, 3);
+}
+
+function drawTransformedLayer(
   ctx: CanvasRenderingContext2D,
-  bitmap: HTMLCanvasElement,
+  layer: HTMLCanvasElement,
+  width: number,
+  height: number,
+  scale: number,
+  panX: number,
+  panY: number,
+  alpha = 1,
+  rotationRad = 0
+) {
+  ctx.save();
+  ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+  ctx.translate(width / 2 + panX, height / 2 + panY);
+  if (rotationRad !== 0) {
+    ctx.rotate(rotationRad);
+  }
+  ctx.scale(scale, scale);
+  ctx.drawImage(layer, -width / 2, -height / 2, width, height);
+  ctx.restore();
+}
+
+function drawAnimatedScene(
+  ctx: CanvasRenderingContext2D,
+  visual: SceneVisualBitmap,
   width: number,
   height: number,
   progress: number,
+  localTime: number,
   sceneIndex: number,
   alpha: number
 ) {
   const eased = easeInOutSine(progress);
-  const mode = sceneIndex % 4;
+  const dir = sceneIndex % 2 === 0 ? 1 : -1;
+  const enterT = easeOutCubic(Math.min(1, localTime / 0.85));
 
-  let scale = 1.0;
-  let panX = 0;
-  let panY = 0;
+  if (!visual.layers) {
+    // Expressive camera choreography for raster/composite visuals
+    const mode = sceneIndex % 4;
+    let scale = 1.03;
+    let panX = 0;
+    let panY = 0;
 
-  if (mode === 0) {
-    // Slow zoom in + gentle upward drift
-    scale = 1.02 + eased * 0.11;
-    panX = (eased - 0.5) * width * 0.025;
-    panY = (0.5 - eased) * height * 0.03;
-  } else if (mode === 1) {
-    // Slow zoom out + right-to-left pan
-    scale = 1.13 - eased * 0.1;
-    panX = (0.5 - eased) * width * 0.04;
-    panY = (eased - 0.5) * height * 0.02;
-  } else if (mode === 2) {
-    // Diagonal zoom in
-    scale = 1.0 + eased * 0.12;
-    panX = (eased - 0.5) * -width * 0.035;
-    panY = (eased - 0.5) * -height * 0.025;
-  } else {
-    // Subtle zoom out centered
-    scale = 1.12 - eased * 0.09;
-    panX = (eased - 0.5) * width * 0.02;
-    panY = (0.5 - eased) * height * 0.025;
+    if (mode === 0) {
+      scale = 1.03 + eased * 0.13;
+      panX = (eased - 0.5) * width * 0.04;
+      panY = (0.5 - eased) * height * 0.035;
+    } else if (mode === 1) {
+      scale = 1.15 - eased * 0.11;
+      panX = (0.5 - eased) * width * 0.045;
+      panY = (eased - 0.5) * height * 0.025;
+    } else if (mode === 2) {
+      scale = 1.02 + eased * 0.14;
+      panX = (eased - 0.5) * -width * 0.04;
+      panY = (eased - 0.5) * -height * 0.03;
+    } else {
+      scale = 1.14 - eased * 0.1;
+      panX = (eased - 0.5) * width * 0.03;
+      panY = (0.5 - eased) * height * 0.03;
+    }
+
+    drawTransformedLayer(ctx, visual.composite, width, height, scale, panX, panY, alpha);
+    return;
   }
 
+  const { bg, mid, subject, fx } = visual.layers;
+
+  // Layer 1: Sky / Distant Horizon (slow majestic camera drift)
+  const bgScale = 1.02 + eased * 0.06;
+  const bgPanX = (eased - 0.5) * width * 0.018 * dir;
+  const bgPanY = (0.5 - eased) * height * 0.012;
+  drawTransformedLayer(ctx, bg, width, height, bgScale, bgPanX, bgPanY, alpha);
+
+  // Layer 2: Midground scenery (2.4x horizontal parallax separation)
+  const midScale = 1.04 + eased * 0.09;
+  const midPanX = (eased - 0.5) * width * 0.052 * dir;
+  const midPanY = (0.5 - eased) * height * 0.024 + Math.sin(localTime * 0.8) * 3;
+  drawTransformedLayer(ctx, mid, width, height, midScale, midPanX, midPanY, alpha);
+
+  // Layer 3: Main Storytelling Characters / Subjects (entrance rise + breathing/walking motion + push-in)
+  const subjectEnterY = (1 - enterT) * 26;
+  const breatheY = Math.sin(localTime * 1.55 + sceneIndex) * 5.5;
+  const walkX = Math.sin(localTime * 0.85 + sceneIndex * 1.3) * 7 * dir;
+  const subjectScale = (0.98 + enterT * 0.05) + eased * 0.09;
+  const subjectPanX = (eased - 0.5) * width * 0.032 * -dir + walkX;
+  const subjectPanY = subjectEnterY + breatheY - eased * height * 0.015;
+  const subtleTilt = Math.sin(localTime * 0.9 + sceneIndex) * 0.008;
+  drawTransformedLayer(
+    ctx,
+    subject,
+    width,
+    height,
+    subjectScale,
+    subjectPanX,
+    subjectPanY,
+    alpha,
+    subtleTilt
+  );
+
+  // Layer 4: Foreground wind/sky elements (strongest parallax sweep)
+  const fxScale = 1.06 + eased * 0.1;
+  const fxPanX = (eased - 0.5) * width * 0.095 * dir + Math.sin(localTime * 1.1) * 10;
+  const fxPanY = Math.cos(localTime * 1.2 + sceneIndex) * 6;
+  drawTransformedLayer(ctx, fx, width, height, fxScale, fxPanX, fxPanY, alpha);
+}
+
+function drawStoryAtmosphericEffects(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  scene: SceneItem,
+  localTime: number,
+  clampedTime: number,
+  sceneIdx: number
+) {
+  const hint = `${scene.image_prompt} ${scene.english_narration}`.toLowerCase();
+  const hasRain = /rain|storm|tear|flood|thunder|grief|weep/.test(hint);
+  const hasWings = /bird|angel|wing|butterfly|fly|dove|sky|messenger|freedom/.test(hint);
+  const hasWarmGlow = /sun|dawn|light|hope|fire|candle|lantern|gold|angel|shabbat|morning/.test(
+    hint
+  );
+  const hasWind = /wind|desert|sand|path|travel|journey|road|walk|step|desert/.test(hint);
+
   ctx.save();
-  ctx.globalAlpha = alpha;
-  ctx.translate(width / 2 + panX, height / 2 + panY);
-  ctx.scale(scale, scale);
-  ctx.drawImage(bitmap, -width / 2, -height / 2, width, height);
+
+  // 1. Dynamic volumetric light beams sweeping gently from upper sky
+  const rayAlpha = hasWarmGlow ? 0.13 : 0.075;
+  const rayShift = Math.sin(clampedTime * 0.55 + sceneIdx) * width * 0.12;
+  const rayGrad = ctx.createLinearGradient(width * 0.2 + rayShift, 0, width * 0.75, height * 0.65);
+  rayGrad.addColorStop(0, `rgba(253, 230, 138, ${rayAlpha.toFixed(3)})`);
+  rayGrad.addColorStop(0.55, `rgba(253, 230, 138, ${(rayAlpha * 0.35).toFixed(3)})`);
+  rayGrad.addColorStop(1, 'rgba(253, 230, 138, 0)');
+  ctx.fillStyle = rayGrad;
+  ctx.beginPath();
+  ctx.moveTo(width * 0.12 + rayShift, 0);
+  ctx.lineTo(width * 0.48 + rayShift, 0);
+  ctx.lineTo(width * 0.92 + rayShift * 0.5, height * 0.68);
+  ctx.lineTo(width * 0.42 + rayShift * 0.5, height * 0.68);
+  ctx.closePath();
+  ctx.fill();
+
+  // 2. Animated rain streaks when story evokes rain/storms
+  if (hasRain) {
+    ctx.strokeStyle = 'rgba(186, 230, 253, 0.28)';
+    ctx.lineWidth = 1.4;
+    for (let i = 0; i < 26; i++) {
+      const rx = ((i * 59 + clampedTime * 190) % (width + 80)) - 40;
+      const ry = ((i * 83 + clampedTime * 680) % (height * 0.78));
+      ctx.beginPath();
+      ctx.moveTo(rx, ry);
+      ctx.lineTo(rx - 8, ry + 26);
+      ctx.stroke();
+    }
+  }
+
+  // 3. Animated gliding winged silhouettes (birds / butterflies / distant messengers)
+  if (hasWings) {
+    for (let b = 0; b < 4; b++) {
+      const speed = 0.09 + b * 0.025;
+      const bx = (((localTime * speed + b * 0.27) % 1.2) - 0.1) * width;
+      const by = height * (0.14 + b * 0.065) + Math.sin(clampedTime * 2.2 + b * 1.7) * 14;
+      const flap = Math.sin(clampedTime * 7.5 + b * 2.1) * 7;
+      const span = 14 - b * 1.5;
+
+      ctx.strokeStyle = hasWarmGlow
+        ? 'rgba(254, 240, 138, 0.55)'
+        : 'rgba(226, 232, 240, 0.48)';
+      ctx.lineWidth = 2.2;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(bx - span, by - flap);
+      ctx.quadraticCurveTo(bx - span * 0.45, by - Math.abs(flap) * 0.6 - 5, bx, by);
+      ctx.quadraticCurveTo(bx + span * 0.45, by - Math.abs(flap) * 0.6 - 5, bx + span, by - flap);
+      ctx.stroke();
+    }
+  }
+
+  // 4. Flowing wind/journey ribbons across mid-sky
+  if (hasWind) {
+    for (let w = 0; w < 3; w++) {
+      const yBase = height * (0.24 + w * 0.16);
+      const offset = ((clampedTime * (85 + w * 22)) % (width + 260)) - 130;
+      ctx.strokeStyle = `rgba(255, 255, 255, ${0.11 - w * 0.02})`;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(offset - 120, yBase);
+      ctx.bezierCurveTo(
+        offset - 40,
+        yBase - 18,
+        offset + 40,
+        yBase + 18,
+        offset + 120,
+        yBase - 4
+      );
+      ctx.stroke();
+    }
+  }
+
+  // 5. Rising luminous dust motes / warm sparks
+  const moteCount = 18;
+  for (let i = 0; i < moteCount; i++) {
+    const seed = (sceneIdx + 1) * 37 + i * 19;
+    const baseX = ((seed * 73) % 100) / 100;
+    const baseY = ((seed * 41) % 76) / 100;
+    const speed = 0.032 + (seed % 5) * 0.011;
+    const x =
+      (((baseX + Math.sin(clampedTime * 0.75 + seed) * 0.045) * width + width) % width);
+    const y = (((baseY - localTime * speed) % 0.78 + 0.78) % 0.78) * height;
+    const r = 1.6 + (seed % 4) * 1.05;
+    const alpha = 0.16 + 0.18 * Math.sin(clampedTime * 1.8 + seed);
+    ctx.fillStyle = hasWarmGlow
+      ? `rgba(253, 224, 71, ${Math.max(0.05, alpha).toFixed(3)})`
+      : `rgba(255, 255, 255, ${Math.max(0.05, alpha).toFixed(3)})`;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
   ctx.restore();
 }
 
@@ -213,7 +575,6 @@ function renderSubtitles(
   const chunks = buildSubtitleChunks(scene.word_pairs);
   if (!chunks.length) return;
 
-  // Find active word index across all pairs
   let activeWordId: string | null = null;
   let activeWordIndex = -1;
   for (let i = 0; i < scene.word_pairs.length; i++) {
@@ -254,7 +615,6 @@ function renderSubtitles(
   ctx.font = `700 ${fontSize}px Heebo, system-ui, sans-serif`;
   ctx.textBaseline = 'middle';
 
-  // Wrap chunk words into 1 or 2 RTL lines
   const lines: Array<Array<{ pair: WordPair; text: string; width: number; globalIdx: number }>> = [[]];
   let currentLineWidth = 0;
 
@@ -285,7 +645,6 @@ function renderSubtitles(
   const boxBottomY = aspectRatio === '9:16' ? height * 0.86 : height * 0.89;
   const boxY = boxBottomY - boxHeight;
 
-  // High-contrast rounded subtitle box
   ctx.fillStyle = 'rgba(9, 13, 24, 0.84)';
   drawRoundedRect(ctx, boxX, boxY, boxWidth, boxHeight, 20);
   ctx.fill();
@@ -294,7 +653,6 @@ function renderSubtitles(
   ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
   ctx.stroke();
 
-  // Render each line RTL (word 0 at the right edge of the centered line, moving leftward)
   lines.forEach((line, lineIdx) => {
     const totalLineW = lineWidths[lineIdx];
     let rightCursor = width / 2 + totalLineW / 2;
@@ -305,7 +663,6 @@ function renderSubtitles(
       const isSpoken = item.globalIdx <= activeWordIndex;
 
       if (isActive) {
-        // Optional subtle highlight capsule behind active word
         ctx.fillStyle = 'rgba(250, 204, 21, 0.22)';
         drawRoundedRect(
           ctx,
@@ -327,7 +684,6 @@ function renderSubtitles(
             : 'rgba(255, 255, 255, 0.72)'
         : '#FFFFFF';
 
-      // Draw Hebrew word right-aligned at rightCursor
       ctx.direction = 'rtl';
       ctx.textAlign = 'right';
       ctx.fillText(item.text, rightCursor, centerY);
@@ -379,42 +735,33 @@ export function renderVideoFrame(
   const localTime = Math.max(0, clampedTime - scene.globalStartSec);
   const progress = Math.min(1, localTime / sceneDur);
 
-  const bitmap = scene.visualUrl ? bitmaps.get(scene.visualUrl) : undefined;
-  const crossfadeDur = 0.35;
+  const visual = scene.visualUrl ? bitmaps.get(scene.visualUrl) : undefined;
+  const crossfadeDur = 0.45;
 
-  if (bitmap) {
-    drawKenBurnsImage(ctx, bitmap, width, height, progress, activeIdx, 1);
+  if (visual) {
+    drawAnimatedScene(ctx, visual, width, height, progress, localTime, activeIdx, 1);
   }
 
-  // Smooth cross-fade from previous scene at the start of the new scene
+  // Smooth layered cross-dissolve + warm cinematic transition flash between scenes
   if (activeIdx > 0 && localTime < crossfadeDur) {
     const prevScene = scenes[activeIdx - 1];
-    const prevBitmap = prevScene.visualUrl ? bitmaps.get(prevScene.visualUrl) : undefined;
-    if (prevBitmap) {
-      const fadeAlpha = 1 - localTime / crossfadeDur;
-      drawKenBurnsImage(ctx, prevBitmap, width, height, 1, activeIdx - 1, fadeAlpha);
+    const prevVisual = prevScene.visualUrl ? bitmaps.get(prevScene.visualUrl) : undefined;
+    const tNorm = localTime / crossfadeDur;
+    if (prevVisual) {
+      const fadeAlpha = 1 - easeInOutSine(tNorm);
+      drawAnimatedScene(ctx, prevVisual, width, height, 1, sceneDur, activeIdx - 1, fadeAlpha);
+    }
+    const flashAlpha = Math.sin(tNorm * Math.PI) * 0.14;
+    if (flashAlpha > 0.005) {
+      ctx.fillStyle = `rgba(255, 248, 225, ${flashAlpha.toFixed(3)})`;
+      ctx.fillRect(0, 0, width, height);
     }
   }
 
-  // Deterministic ambient floating motes / atmospheric depth motion
-  ctx.save();
-  for (let i = 0; i < 14; i++) {
-    const seed = (activeIdx + 1) * 31 + i * 17;
-    const baseX = ((seed * 73) % 100) / 100;
-    const baseY = ((seed * 41) % 78) / 100;
-    const speed = 0.025 + ((seed % 5) * 0.008);
-    const x = ((baseX + Math.sin(clampedTime * 0.6 + seed) * 0.035) * width + width) % width;
-    const y = ((baseY - (localTime * speed)) % 0.8 + 0.8) % 0.8 * height;
-    const r = 1.6 + (seed % 3) * 1.1;
-    const alpha = 0.14 + 0.14 * Math.sin(clampedTime * 1.5 + seed);
-    ctx.fillStyle = `rgba(255, 255, 255, ${alpha.toFixed(3)})`;
-    ctx.beginPath();
-    ctx.arc(x, y, r, 0, Math.PI * 2);
-    ctx.fill();
-  }
-  ctx.restore();
+  // Story-matched atmospheric motion (volumetric sunbeams, rain, flying wings, wind ribbons, dust motes)
+  drawStoryAtmosphericEffects(ctx, width, height, scene, localTime, clampedTime, activeIdx);
 
-  // Contrast scrim in the lower third for crisp subtitle legibility
+  // Subtle cinematic vignette & lower-third contrast scrim for crisp subtitle legibility
   const scrim = ctx.createLinearGradient(0, height * 0.56, 0, height);
   scrim.addColorStop(0, 'rgba(2, 6, 23, 0)');
   scrim.addColorStop(0.55, 'rgba(2, 6, 23, 0.45)');
@@ -422,7 +769,6 @@ export function renderVideoFrame(
   ctx.fillStyle = scrim;
   ctx.fillRect(0, height * 0.56, width, height * 0.44);
 
-  // Render clean RTL Hebrew subtitles synchronized to audio chunks
   renderSubtitles(
     ctx,
     width,

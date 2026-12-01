@@ -1,6 +1,6 @@
 import React from 'react';
-import { FileText, Mic, Palette, Smartphone, Square, Sparkles } from 'lucide-react';
-import type { AspectRatio, VisualStyle, VoiceStyle } from '../types';
+import { FileText, Mic, Music, Palette, Smartphone, Square, Sparkles } from 'lucide-react';
+import type { AspectRatio, MusicStyle, VisualStyle, VoiceStyle } from '../types';
 
 const SAMPLE_ARTICLE = `המהפכה השקטה של ערי המדבר החכמות: איך אדריכלות קדומה מלמדת את ההייטק המודרני לקרר את העולם
 
@@ -17,11 +17,13 @@ interface InputPanelProps {
   aspectRatio: AspectRatio;
   voiceStyle: VoiceStyle;
   visualStyle: VisualStyle;
+  musicStyle: MusicStyle;
   errorMessage: string | null;
   onChangeArticle: (value: string) => void;
   onChangeAspectRatio: (value: AspectRatio) => void;
   onChangeVoiceStyle: (value: VoiceStyle) => void;
   onChangeVisualStyle: (value: VisualStyle) => void;
+  onChangeMusicStyle: (value: MusicStyle) => void;
   onGenerate: () => void;
 }
 
@@ -39,16 +41,27 @@ const VISUAL_OPTIONS: Array<{ id: VisualStyle; label: string; detail: string }> 
   { id: 'modern_3d', label: 'תלת-ממד סיפורי', detail: 'דמויות וסצנות מפוסלות בתאורת סטודיו עשירה' },
 ];
 
+const MUSIC_OPTIONS: Array<{ id: MusicStyle; label: string }> = [
+  { id: 'auto', label: 'התאמה אוטומטית למאמר' },
+  { id: 'cinematic_drama', label: 'דרמה קולנועית (צ׳לו ופסנתר)' },
+  { id: 'warm_inspiration', label: 'השראה חמה ומרגשת' },
+  { id: 'calm_documentary', label: 'דוקומנטרי רגוע ועמוק' },
+  { id: 'energetic_pulse', label: 'קצבי ומודרני' },
+  { id: 'none', label: 'ללא מנגינת רקע' },
+];
+
 export const InputPanel: React.FC<InputPanelProps> = ({
   article,
   aspectRatio,
   voiceStyle,
   visualStyle,
+  musicStyle,
   errorMessage,
   onChangeArticle,
   onChangeAspectRatio,
   onChangeVoiceStyle,
   onChangeVisualStyle,
+  onChangeMusicStyle,
   onGenerate,
 }) => {
   const wordCount = article.trim() ? article.trim().split(/\s+/).length : 0;
@@ -233,6 +246,30 @@ export const InputPanel: React.FC<InputPanelProps> = ({
                 ))}
               </div>
             </div>
+            <hr className="border-slate-100" />
+
+            {/* Background Music Selector */}
+            <div>
+              <div className="flex items-center justify-between gap-2 mb-2.5">
+                <div className="flex items-center gap-2">
+                  <Music className="w-4 h-4 text-slate-600" />
+                  <h2 className="text-sm font-bold text-slate-900">מנגינת רקע לדיבור</h2>
+                </div>
+                <span className="text-[11px] text-slate-500">מונמכת אוטומטית בזמן דיבור</span>
+              </div>
+              <select
+                value={musicStyle}
+                onChange={(e) => onChangeMusicStyle(e.target.value as MusicStyle)}
+                aria-label="בחירת מנגינת רקע"
+                className="w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-sm font-medium text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-600 cursor-pointer"
+              >
+                {MUSIC_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
 
           {/* Primary Action Footer */}
@@ -247,7 +284,7 @@ export const InputPanel: React.FC<InputPanelProps> = ({
               <span>צור סרטון מהמאמר</span>
             </button>
             <p className="mt-2.5 text-center text-xs text-slate-500">
-              10–16 סצנות · סנכרון מילה-במילה · ייצוא MP4 מתחת ל-25MB
+              8–12 סצנות מונפשות · מנגינת רקע מותאמת · ייצוא MP4 מתחת ל-25MB
             </p>
           </div>
         </aside>

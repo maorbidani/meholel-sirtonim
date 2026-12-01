@@ -1,6 +1,6 @@
 import React, { useEffect, useRef } from 'react';
-import { Download, Eye, Pause, Play, RotateCcw } from 'lucide-react';
-import type { AspectRatio, SceneItem } from '../types';
+import { Download, Eye, Music, Pause, Play, RotateCcw } from 'lucide-react';
+import type { AspectRatio, MusicStyle, SceneItem } from '../types';
 import { formatTimecode } from '../lib/audioTiming';
 import {
   type BitmapCache,
@@ -17,12 +17,16 @@ interface VideoPreviewPlayerProps {
   isPlaying: boolean;
   showEnglishHint: boolean;
   highlightActiveWord?: boolean;
+  musicStyle: MusicStyle;
+  musicVolume: number;
   isExporting: boolean;
   exportProgress: number;
   exportStageLabel: string;
   onTogglePlay: () => void;
   onSeek: (timeSec: number) => void;
   onToggleEnglishHint: () => void;
+  onChangeMusicStyle: (style: MusicStyle) => void;
+  onChangeMusicVolume: (vol: number) => void;
   onExportMp4: () => void;
 }
 
@@ -35,12 +39,16 @@ export const VideoPreviewPlayer: React.FC<VideoPreviewPlayerProps> = ({
   isPlaying,
   showEnglishHint,
   highlightActiveWord = false,
+  musicStyle,
+  musicVolume,
   isExporting,
   exportProgress,
   exportStageLabel,
   onTogglePlay,
   onSeek,
   onToggleEnglishHint,
+  onChangeMusicStyle,
+  onChangeMusicVolume,
   onExportMp4,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -168,6 +176,44 @@ export const VideoPreviewPlayer: React.FC<VideoPreviewPlayerProps> = ({
             <Eye className="w-3.5 h-3.5" />
             <span>{showEnglishHint ? 'מילה באנגלית: מוצגת' : 'הצג מילה באנגלית מעל הכתובית'}</span>
           </button>
+        </div>
+
+        {/* Background Music Controls */}
+        <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            <Music className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+            <select
+              value={musicStyle}
+              onChange={(e) => onChangeMusicStyle(e.target.value as MusicStyle)}
+              aria-label="סגנון מנגינת רקע"
+              className="flex-1 min-w-[140px] rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-800 focus:outline-none focus:border-emerald-600 cursor-pointer"
+            >
+              <option value="auto">מנגינה אוטומטית</option>
+              <option value="cinematic_drama">דרמה קולנועית</option>
+              <option value="warm_inspiration">השראה חמה</option>
+              <option value="calm_documentary">דוקומנטרי רגוע</option>
+              <option value="energetic_pulse">קצבי ומודרני</option>
+              <option value="none">ללא מנגינה</option>
+            </select>
+          </div>
+
+          {musicStyle !== 'none' && (
+            <div className="flex items-center gap-2 text-xs text-slate-600" dir="ltr">
+              <span className="font-mono-tabular w-8 text-right">
+                {Math.round(musicVolume * 100)}%
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={0.55}
+                step={0.05}
+                value={musicVolume}
+                onChange={(e) => onChangeMusicVolume(Number(e.target.value))}
+                aria-label="עוצמת מנגינת רקע"
+                className="w-20 accent-emerald-600 cursor-pointer h-1.5 bg-slate-200 rounded-lg"
+              />
+            </div>
+          )}
         </div>
       </div>
 

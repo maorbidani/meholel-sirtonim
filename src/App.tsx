@@ -3,6 +3,7 @@ import { CheckCircle2 } from 'lucide-react';
 import type {
   AspectRatio,
   GeneratedScriptResponse,
+  MusicStyle,
   SceneItem,
   StudioStep,
   VisualStyle,
@@ -15,6 +16,7 @@ import {
   getSharedAudioContext,
   recalculateTimeline,
 } from './lib/audioTiming';
+import { mixSpeechWithMusic, resolveMusicMood } from './lib/backgroundMusic';
 import {
   type BitmapCache,
   buildFallbackCanvas,
@@ -89,6 +91,8 @@ export default function App() {
   const [aspectRatio, setAspectRatio] = useState<AspectRatio>('9:16');
   const [voiceStyle, setVoiceStyle] = useState<VoiceStyle>('dramatic_deep');
   const [visualStyle, setVisualStyle] = useState<VisualStyle>('cinematic_realism');
+  const [musicStyle, setMusicStyle] = useState<MusicStyle>('auto');
+  const [musicVolume, setMusicVolume] = useState<number>(0.28);
 
   const [videoTitleHe, setVideoTitleHe] = useState('');
   const [scriptModelUsed, setScriptModelUsed] = useState<string>('');
@@ -115,6 +119,7 @@ export default function App() {
   const [currentTimeSec, setCurrentTimeSec] = useState(0);
   const [showEnglishHint, setShowEnglishHint] = useState(false);
   const [highlightActiveWord] = useState(false);
+  const speechOnlyAudioRef = useRef<AudioBuffer | null>(null);
   const combinedAudioRef = useRef<AudioBuffer | null>(null);
   const audioSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const playStartWallRef = useRef<number>(0);
@@ -285,19 +290,53 @@ export default function App() {
     []
   );
 
-  const finalizeAudioTimeline = useCallback(async (currentScenes: SceneItem[]) => {
-    const { scenes: timedScenes, totalDurationSec: total } =
-      recalculateTimeline(currentScenes);
-    setScenes(timedScenes);
-    setTotalDurationSec(total);
-    try {
-      const combined = await concatenateAudioBuffers(timedScenes, 48000);
-      combinedAudioRef.current = combined;
-    } catch (err) {
-      console.warn('Audio concatenation warning:', err);
-    }
-    return { timedScenes, total };
-  }, []);
+  const resolvedMusicMood = resolveMusicMood(musicStyle, voiceStyle, article);
+
+  const finalizeAudioTimeline = useCallback(
+    async (currentScenes: SceneItem[]) => {
+      const { scenes: timedScenes, totalDurationSec: total } =
+        recalculateTimeline(currentScenes);
+      setScenes(timedScenes);
+      setTotalDurationSec(total);
+      try {
+        const speechOnly = await concatenateAudioBuffers(timedScenes, 48000);
+        speechOnlyAudioRef.current = speechOnly;
+        combinedAudioRef.current = await mixSpeechWithMusic(
+          speechOnly,
+          resolvedMusicMood,
+          musicVolume
+        );
+      } catch (err) {
+        console.warn('Audio concatenation warning:', err);
+      }
+      return { timedScenes, total };
+    },
+    [resolvedMusicMood, musicVolume]
+  );
+
+  // Re-mix preview audio smoothly whenever the user switches background music style or volume
+  useEffect(() => {
+    const speechOnly = speechOnlyAudioRef.current;
+    if (!speechOnly) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const remixed = await mixSpeechWithMusic(
+          speechOnly,
+          resolvedMusicMood,
+          musicVolume
+        );
+        if (!cancelled) {
+          combinedAudioRef.current = remixed;
+        }
+      } catch (err) {
+        console.warn('Music remix warning:', err);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [resolvedMusicMood, musicVolume]);
 
   const handleStartGeneration = async () => {
     if (article.trim().length < 40) return;
@@ -579,6 +618,8 @@ export default function App() {
         title: videoTitleHe || 'whatsapp-video',
         showEnglishHint,
         highlightActiveWord,
+        musicMood: resolvedMusicMood,
+        musicVolume,
         onProgress: (pct, label) => {
           setExportProgress(pct);
           setExportStageLabel(label);
@@ -646,11 +687,13 @@ export default function App() {
           aspectRatio={aspectRatio}
           voiceStyle={voiceStyle}
           visualStyle={visualStyle}
+          musicStyle={musicStyle}
           errorMessage={errorMessage}
           onChangeArticle={setArticle}
           onChangeAspectRatio={setAspectRatio}
           onChangeVoiceStyle={setVoiceStyle}
           onChangeVisualStyle={setVisualStyle}
+          onChangeMusicStyle={setMusicStyle}
           onGenerate={handleStartGeneration}
         />
       )}
@@ -740,12 +783,22 @@ export default function App() {
                 isPlaying={isPlaying}
                 showEnglishHint={showEnglishHint}
                 highlightActiveWord={highlightActiveWord}
+                musicStyle={musicStyle}
+                musicVolume={musicVolume}
                 isExporting={isExporting}
                 exportProgress={exportProgress}
                 exportStageLabel={exportStageLabel}
                 onTogglePlay={handleTogglePlay}
                 onSeek={handleSeek}
                 onToggleEnglishHint={() => setShowEnglishHint((v) => !v)}
+                onChangeMusicStyle={(style) => {
+                  stopPlayback();
+                  setMusicStyle(style);
+                }}
+                onChangeMusicVolume={(vol) => {
+                  stopPlayback();
+                  setMusicVolume(vol);
+                }}
                 onExportMp4={handleExportMp4}
               />
             </div>

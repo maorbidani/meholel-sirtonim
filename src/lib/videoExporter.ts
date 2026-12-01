@@ -1,6 +1,7 @@
 import { Muxer, ArrayBufferTarget } from 'mp4-muxer';
-import type { AspectRatio, SceneItem } from '../types';
+import type { AspectRatio, MusicStyle, SceneItem } from '../types';
 import { concatenateAudioBuffers } from './audioTiming';
+import { mixSpeechWithMusic } from './backgroundMusic';
 import {
   type BitmapCache,
   getCanvasDimensions,
@@ -79,6 +80,8 @@ export async function exportWhatsAppVideo(params: {
   title: string;
   showEnglishHint: boolean;
   highlightActiveWord?: boolean;
+  musicMood?: Exclude<MusicStyle, 'auto'>;
+  musicVolume?: number;
   onProgress: (pct: number, stageLabel: string) => void;
 }): Promise<ExportResult> {
   const {
@@ -89,6 +92,8 @@ export async function exportWhatsAppVideo(params: {
     title,
     showEnglishHint,
     highlightActiveWord = false,
+    musicMood = 'cinematic_drama',
+    musicVolume = 0.28,
     onProgress,
   } = params;
 
@@ -102,8 +107,9 @@ export async function exportWhatsAppVideo(params: {
   const maxVideoBitrate = Math.floor(maxTotalBits / safeDuration - audioBitrate);
   const videoBitrate = Math.max(550_000, Math.min(1_800_000, maxVideoBitrate));
 
-  onProgress(3, 'מאחד את רצועת האודיו...');
-  const combinedAudio = await concatenateAudioBuffers(scenes, 48000);
+  onProgress(3, 'מאחד פסקול ומשלב מנגינת רקע...');
+  const speechAudio = await concatenateAudioBuffers(scenes, 48000);
+  const combinedAudio = await mixSpeechWithMusic(speechAudio, musicMood, musicVolume);
 
   const safeSlug =
     title

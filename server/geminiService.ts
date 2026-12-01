@@ -595,6 +595,7 @@ export async function generateSceneVisual(body: Record<string, unknown>) {
   }
 
   // Fallback chain: rich, detailed figurative multi-layered SVG across text models
+  const sid = Number(sceneId || 1);
   const svgPrompt = `Create a vivid, figurative narrative SVG editorial illustration for Scene ${Number(sceneIndex ?? 0) + 1} of ${Number(totalScenes ?? 12)}.
 
 Canvas: viewBox="0 0 ${width} ${height}" width="${width}" height="${height}".
@@ -602,12 +603,18 @@ Style: ${styleDesc}.
 Palette (add warm highlights, skin/cloth tones, golden rim light, deep shadows): ${palette.join(', ')}.
 Scene to Illustrate FIGURATIVELY: ${imagePrompt}
 
-RULES:
-1. FIGURATIVE CHARACTERS & SETTING ONLY: Draw recognizable people, travelers, historical/biblical figures, angels, animals, trees, buildings, or landscapes directly depicting "${imagePrompt}". NO abstract hexagons, cubes, diamonds, or generic geometric shapes!
-2. Frame the focal characters clearly in the upper-middle zone (y = 160 to ${Math.round(height * 0.72)}). Keep the bottom 24% dark/calm for subtitles.
-3. Build 14 to 22 clean, bold SVG elements (<linearGradient>, <radialGradient>, <path>, <polygon>, <circle>, <ellipse>) across 5 layers: sky/sun glow, distant horizon/mountains, midground environment/light rays, detailed foreground characters/props (heads, cloaks, robes, arms, staffs/wings), and subtle stars/motes. Keep <path> coordinates concise (integer values).
-4. VALID XML: close every tag, no unescaped &, NO <text>, <tspan>, <image>, external URLs, or <script>. Prefix IDs with "s${Number(sceneId || 1)}_".
-5. Return JSON with field "svg_markup".`;
+CRITICAL LAYERED ANIMATION STRUCTURE:
+Group ALL visual elements inside 4 exact top-level <g> layers (after <defs>) so each layer can animate independently in 2.5D parallax:
+1. <g id="s${sid}_bg">: Atmospheric sky gradient, sun/moon radial glow, stars, and distant mountains/horizon.
+2. <g id="s${sid}_mid">: Midground environment (rolling dunes, trees, tents, stone paths, buildings, clouds, diagonal translucent light rays).
+3. <g id="s${sid}_subject">: Main storytelling characters, people, travelers, angels, animals, or focal props clearly framed in y = 180 to ${Math.round(height * 0.72)} with layered robes/cloaks, heads, arms, staffs/wings, and expressive rim highlights.
+4. <g id="s${sid}_fx">: Foreground floating elements (birds/butterflies/angels in sky, drifting dust/wind lines, foreground silhouette branches) keeping bottom 24% dark/calm for subtitles.
+
+STRICT RULES:
+- FIGURATIVE CHARACTERS & REAL SETTING ONLY: NO abstract hexagons, cubes, diamonds, or generic geometric shapes!
+- Include 16 to 24 clean, bold SVG shapes total with concise integer coordinates.
+- VALID XML: close every tag, no unescaped &, NO <text>, <tspan>, <image>, external URLs, or <script>. Prefix all IDs with "s${sid}_".
+- Return JSON with field "svg_markup".`;
 
   try {
     const svgModels = fastMode
